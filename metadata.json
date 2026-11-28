@@ -1,0 +1,6 @@
+{
+  "name": "PulseShield ER",
+  "description": "Public Hospital & 1990 Suwa Seriya Emergency Dispatch Console for real-time crash telemetry, ambulance dispatch, and ER trauma bay coordination.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,354 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Driver Medical ID profile written by PulseShield Driver Webapp (Module 1).",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Driver full name."
+        },
+        "bloodType": {
+          "type": "string",
+          "enum": ["O+", "O-", "A+", "A-", "B+", "B-", "AB+", "AB-", "Unknown"],
+          "description": "Driver blood group."
+        },
+        "allergies": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Known clinical allergies."
+        },
+        "conditions": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Known medical conditions."
+        },
+        "emergencyContact": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "ICE contact name or phone."
+        },
+        "webhookUrl": {
+          "type": "string",
+          "maxLength": 500,
+          "pattern": "^$|^https://.*",
+          "description": "Optional HTTPS notification webhook."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest profile update."
+        }
+      },
+      "required": [
+        "name",
+        "bloodType",
+        "allergies",
+        "conditions",
+        "emergencyContact",
+        "webhookUrl",
+        "updatedAt"
+      ]
+    },
+    "Emergency": {
+      "title": "Emergency",
+      "description": "Real-time crash / medical SOS alert synced between PulseShield Driver Webapp (Module 1) and PulseShield ER (Module 2).",
+      "type": "object",
+      "properties": {
+        "driverId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the driver."
+        },
+        "driverName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Full name of the driver."
+        },
+        "snapshotBase64": {
+          "type": "string",
+          "maxLength": 200000,
+          "description": "Base64 JPEG camera snapshot captured on emergency trigger."
+        },
+        "gps": {
+          "type": "object",
+          "description": "Crash GPS coordinates { lat, lng }."
+        },
+        "medicalProfile": {
+          "type": "object",
+          "description": "Embedded Medical ID snapshot { name, bloodType, allergies, conditions, emergencyContact }."
+        },
+        "triageBrief": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "AI-generated ER triage summary from Module 1."
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore serverTimestamp() when SOS was created."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["CRITICAL", "DISPATCHED", "RESOLVED"],
+          "description": "Current 2-way synced emergency dispatch status."
+        },
+        "hospitalEta": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Nullable ETA string set by Hospital ER on dispatch (e.g., '4 mins')."
+        }
+      },
+      "required": [
+        "driverId",
+        "driverName",
+        "snapshotBase64",
+        "gps",
+        "medicalProfile",
+        "triageBrief",
+        "timestamp",
+        "status",
+        "hospitalEta"
+      ]
+    },
+    "Ambulance": {
+      "title": "Ambulance",
+      "description": "1990 Suwa Seriya emergency ambulance unit status and GPS coordinates.",
+      "type": "object",
+      "properties": {
+        "callsign": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "description": "1990 unit radio callsign."
+        },
+        "station": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Home dispatch station."
+        },
+        "district": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Operating district."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["available", "en_route", "on_scene", "at_er"],
+          "description": "Current fleet deployment status."
+        },
+        "crewLead": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Lead EMT name."
+        },
+        "lat": {
+          "type": "number",
+          "description": "Current latitude."
+        },
+        "lng": {
+          "type": "number",
+          "description": "Current longitude."
+        },
+        "activeEmergencyId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Linked active emergency ID if deployed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest status update."
+        }
+      },
+      "required": [
+        "callsign",
+        "station",
+        "district",
+        "status",
+        "crewLead",
+        "lat",
+        "lng",
+        "updatedAt"
+      ]
+    },
+    "Hospital": {
+      "title": "Hospital",
+      "description": "Public hospital ER trauma bay and blood bank capacity record.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Hospital name."
+        },
+        "code": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16,
+          "description": "Short hospital code."
+        },
+        "district": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "District name."
+        },
+        "traumaBaysAvailable": {
+          "type": "number",
+          "description": "Available trauma bays."
+        },
+        "traumaBaysTotal": {
+          "type": "number",
+          "description": "Total trauma bays."
+        },
+        "icuBedsAvailable": {
+          "type": "number",
+          "description": "Available ICU beds."
+        },
+        "bloodBankStatus": {
+          "type": "string",
+          "enum": ["optimal", "low_o_neg", "critical"],
+          "description": "Blood bank readiness level."
+        },
+        "lat": {
+          "type": "number",
+          "description": "Hospital GPS latitude."
+        },
+        "lng": {
+          "type": "number",
+          "description": "Hospital GPS longitude."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of latest update."
+        }
+      },
+      "required": [
+        "name",
+        "code",
+        "district",
+        "traumaBaysAvailable",
+        "traumaBaysTotal",
+        "icuBedsAvailable",
+        "bloodBankStatus",
+        "lat",
+        "lng",
+        "updatedAt"
+      ]
+    },
+    "DispatchLog": {
+      "title": "DispatchLog",
+      "description": "Immutable audit record of 1990 dispatch and ER handover actions.",
+      "type": "object",
+      "properties": {
+        "emergencyId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Related emergency document ID."
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Action label (DISPATCHED, RESOLVED, REOPENED)."
+        },
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Dispatcher UID performing the action."
+        },
+        "actorEmail": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Dispatcher email."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Concise 1-line summary of the dispatch event."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the event."
+        }
+      },
+      "required": [
+        "emergencyId",
+        "action",
+        "actorUid",
+        "summary",
+        "createdAt"
+      ]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized ER or 1990 Suwa Seriya dispatcher registry entry.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 120,
+          "description": "Dispatcher verified email."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["dispatcher", "er_doctor", "admin"],
+          "description": "Authorized console role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Provisioned timestamp."
+        }
+      },
+      "required": ["email", "role", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Driver Medical ID profiles written by Module 1."
+    },
+    "/emergencies/{docId}": {
+      "schema": { "$ref": "#/entities/Emergency" },
+      "description": "Live SOS emergencies synced 2-way between Module 1 (Driver Webapp) and Module 2 (PulseShield ER)."
+    },
+    "/ambulances/{ambulanceId}": {
+      "schema": { "$ref": "#/entities/Ambulance" },
+      "description": "1990 Suwa Seriya ambulance fleet units."
+    },
+    "/hospitals/{hospitalId}": {
+      "schema": { "$ref": "#/entities/Hospital" },
+      "description": "Public hospital ER trauma bay and blood bank capacity."
+    },
+    "/dispatchLogs/{logId}": {
+      "schema": { "$ref": "#/entities/DispatchLog" },
+      "description": "Immutable dispatch audit log entries."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized ER / 1990 dispatcher role roster."
+    }
+  }
+}

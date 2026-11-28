@@ -1,0 +1,237 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isVerifiedUser() { return isSignedIn() && request.auth.token.email_verified == true; }
+    function isOwner(uid) { return isVerifiedUser() && request.auth.uid == uid; }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() &&
+        request.auth.token.email == 'themiyamadushanka370@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidBloodType(bt) {
+      return bt is string && bt.size() >= 1 && bt.size() <= 10 &&
+        bt in ['O+', 'O-', 'A+', 'A-', 'B+', 'B-', 'AB+', 'AB-', 'Unknown'];
+    }
+
+    function isValidWebhookUrl(url) {
+      return url is string && url.size() <= 500 &&
+        (url.size() == 0 || url.matches('^https://.*'));
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['name', 'bloodType', 'allergies', 'conditions', 'emergencyContact', 'webhookUrl', 'updatedAt']) &&
+        data.keys().hasOnly(['name', 'bloodType', 'allergies', 'conditions', 'emergencyContact', 'webhookUrl', 'updatedAt']) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+        isValidBloodType(data.bloodType) &&
+        data.allergies is string && data.allergies.size() <= 300 &&
+        data.conditions is string && data.conditions.size() <= 300 &&
+        data.emergencyContact is string && data.emergencyContact.size() <= 120 &&
+        isValidWebhookUrl(data.webhookUrl) &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+
+    function isValidGps(gps) {
+      return gps is map &&
+        gps.keys().hasAll(['lat', 'lng']) &&
+        gps.keys().hasOnly(['lat', 'lng']) &&
+        gps.lat is number && gps.lat >= -90 && gps.lat <= 90 &&
+        gps.lng is number && gps.lng >= -180 && gps.lng <= 180;
+    }
+
+    function isValidMedicalSnapshot(profile) {
+      return profile is map &&
+        profile.keys().hasAll(['name', 'bloodType', 'allergies', 'conditions', 'emergencyContact']) &&
+        profile.keys().hasOnly(['name', 'bloodType', 'allergies', 'conditions', 'emergencyContact']) &&
+        profile.name is string && profile.name.size() >= 1 && profile.name.size() <= 100 &&
+        isValidBloodType(profile.bloodType) &&
+        profile.allergies is string && profile.allergies.size() <= 300 &&
+        profile.conditions is string && profile.conditions.size() <= 300 &&
+        profile.emergencyContact is string && profile.emergencyContact.size() <= 120;
+    }
+
+    function isValidEmergency(data) {
+      return data.keys().hasAll(['driverId', 'driverName', 'snapshotBase64', 'gps', 'medicalProfile', 'triageBrief', 'timestamp', 'status', 'hospitalEta']) &&
+        data.keys().hasOnly(['driverId', 'driverName', 'snapshotBase64', 'gps', 'medicalProfile', 'triageBrief', 'timestamp', 'status', 'hospitalEta']) &&
+        isValidId(data.driverId) &&
+        data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
+        data.snapshotBase64 is string && data.snapshotBase64.size() <= 200000 &&
+        isValidGps(data.gps) &&
+        isValidMedicalSnapshot(data.medicalProfile) &&
+        data.triageBrief is string && data.triageBrief.size() >= 1 && data.triageBrief.size() <= 4000 &&
+        data.timestamp is timestamp &&
+        data.status is string && data.status.size() <= 20 &&
+        data.status in ['CRITICAL', 'DISPATCHED', 'RESOLVED'] &&
+        (data.hospitalEta == null || (data.hospitalEta is string && data.hospitalEta.size() >= 1 && data.hospitalEta.size() <= 40));
+    }
+
+    function isValidAmbulance(data) {
+      return data.keys().hasAll([
+          'callsign', 'station', 'district', 'status',
+          'crewLead', 'lat', 'lng', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'callsign', 'station', 'district', 'status',
+          'crewLead', 'lat', 'lng', 'activeEmergencyId', 'updatedAt'
+        ]) &&
+        data.callsign is string && data.callsign.size() >= 1 && data.callsign.size() <= 48 &&
+        data.station is string && data.station.size() >= 1 && data.station.size() <= 100 &&
+        data.district is string && data.district.size() >= 1 && data.district.size() <= 64 &&
+        data.status is string && data.status.size() <= 16 &&
+        data.status in ['available', 'en_route', 'on_scene', 'at_er'] &&
+        data.crewLead is string && data.crewLead.size() >= 1 && data.crewLead.size() <= 80 &&
+        data.lat is number && data.lat >= -90 && data.lat <= 90 &&
+        data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+        (!('activeEmergencyId' in data) || (data.activeEmergencyId is string && data.activeEmergencyId.size() <= 128)) &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidHospital(data) {
+      return data.keys().hasAll([
+          'name', 'code', 'district', 'traumaBaysAvailable',
+          'traumaBaysTotal', 'icuBedsAvailable', 'bloodBankStatus',
+          'lat', 'lng', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name', 'code', 'district', 'traumaBaysAvailable',
+          'traumaBaysTotal', 'icuBedsAvailable', 'bloodBankStatus',
+          'lat', 'lng', 'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.code is string && data.code.size() >= 1 && data.code.size() <= 16 &&
+        data.district is string && data.district.size() >= 1 && data.district.size() <= 64 &&
+        data.traumaBaysAvailable is number && data.traumaBaysAvailable >= 0 && data.traumaBaysAvailable <= 100 &&
+        data.traumaBaysTotal is number && data.traumaBaysTotal >= 1 && data.traumaBaysTotal <= 100 &&
+        data.traumaBaysAvailable <= data.traumaBaysTotal &&
+        data.icuBedsAvailable is number && data.icuBedsAvailable >= 0 && data.icuBedsAvailable <= 200 &&
+        data.bloodBankStatus is string && data.bloodBankStatus.size() <= 16 &&
+        data.bloodBankStatus in ['optimal', 'low_o_neg', 'critical'] &&
+        data.lat is number && data.lat >= -90 && data.lat <= 90 &&
+        data.lng is number && data.lng >= -180 && data.lng <= 180 &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDispatchLog(data) {
+      return data.keys().hasAll([
+          'emergencyId', 'action', 'actorUid', 'summary', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'emergencyId', 'action', 'actorUid', 'actorEmail', 'summary', 'createdAt'
+        ]) &&
+        isValidId(data.emergencyId) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 64 &&
+        isValidId(data.actorUid) &&
+        data.actorUid == request.auth.uid &&
+        (!('actorEmail' in data) || (data.actorEmail is string && data.actorEmail.size() <= 120)) &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 200 &&
+        data.createdAt is timestamp;
+    }
+
+    match /users/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(uid) && isOwner(uid) && isValidUserProfile(incoming());
+      allow update: if isValidId(uid) && isOwner(uid) && isValidUserProfile(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'bloodType', 'allergies', 'conditions', 'emergencyContact', 'webhookUrl', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    match /emergencies/{docId} {
+      allow get: if isValidId(docId) && isVerifiedUser() &&
+        (existing().driverId == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() &&
+        (resource.data.driverId == request.auth.uid || isBootstrappedAdmin());
+      allow create: if isValidId(docId) && isVerifiedUser() &&
+        isValidEmergency(incoming()) &&
+        incoming().driverId == request.auth.uid &&
+        incoming().status == 'CRITICAL' &&
+        incoming().hospitalEta == null &&
+        incoming().timestamp == request.time;
+      allow update: if isValidId(docId) && isVerifiedUser() &&
+        isValidEmergency(incoming()) &&
+        incoming().driverId == existing().driverId &&
+        incoming().timestamp == existing().timestamp &&
+        (
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'hospitalEta'])) ||
+          (existing().driverId == request.auth.uid && existing().status != 'RESOLVED' && incoming().status == 'RESOLVED' && incoming().diff(existing()).affectedKeys().hasOnly(['status']))
+        );
+      allow delete: if isValidId(docId) && isVerifiedUser() &&
+        isAdmin() &&
+        existing().status == 'RESOLVED';
+    }
+
+    match /ambulances/{ambulanceId} {
+      allow get: if isVerifiedUser() && isValidId(ambulanceId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(ambulanceId) &&
+        isValidAmbulance(incoming()) &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(ambulanceId) &&
+        isValidAmbulance(incoming()) &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'activeEmergencyId', 'lat', 'lng', 'crewLead', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(ambulanceId) && isAdmin();
+    }
+
+    match /hospitals/{hospitalId} {
+      allow get: if isVerifiedUser() && isValidId(hospitalId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(hospitalId) &&
+        isValidHospital(incoming()) &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerifiedUser() &&
+        isValidId(hospitalId) &&
+        isValidHospital(incoming()) &&
+        incoming().updatedAt == request.time &&
+        isAdmin() &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'traumaBaysAvailable', 'icuBedsAvailable', 'bloodBankStatus', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isValidId(hospitalId) && isAdmin();
+    }
+
+    match /dispatchLogs/{logId} {
+      allow get: if isVerifiedUser() && isValidId(logId) && isAdmin();
+      allow list: if isBootstrappedAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(logId) &&
+        isValidDispatchLog(incoming()) &&
+        incoming().createdAt == request.time &&
+        isAdmin() &&
+        exists(/databases/$(database)/documents/emergencies/$(incoming().emergencyId));
+      allow update, delete: if false;
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list, write: if false;
+    }
+  }
+}
