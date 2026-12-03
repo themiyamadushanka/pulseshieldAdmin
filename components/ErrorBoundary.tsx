@@ -141,36 +141,36 @@ export class ErrorBoundary extends React.Component<
             )}
 
             <div className="mt-6 flex flex-col gap-2.5">
-              {this.state.isPermissionError || activeEmail ? (
-                <>
+              <button
+                type="button"
+                disabled={this.state.switching}
+                onClick={this.handleReset}
+                className="w-full h-11 inline-flex items-center justify-center gap-2 px-5 text-sm font-semibold bg-[#0071E3] hover:bg-[#0077ED] disabled:opacity-60 text-white rounded-full shadow-lg shadow-blue-500/25 transition-all cursor-pointer"
+              >
+                <RotateCcw className="h-4 w-4" />
+                Resume Console
+              </button>
+              {(this.state.isPermissionError || activeEmail) && (
+                <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     disabled={this.state.switching}
                     onClick={this.handleSwitchAccount}
-                    className="w-full h-11 inline-flex items-center justify-center gap-2 px-5 text-sm font-semibold bg-[#0071E3] hover:bg-[#0077ED] disabled:opacity-60 text-white rounded-full shadow-lg shadow-blue-500/25 transition-all cursor-pointer"
+                    className="h-10 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium text-[#1D1D1F] bg-white/80 hover:bg-white border border-black/10 rounded-full transition-all cursor-pointer"
                   >
-                    <RefreshCw className="h-4 w-4" />
-                    Switch Google Account
+                    <RefreshCw className="h-3.5 w-3.5 text-[#6E6E73]" />
+                    Switch Account
                   </button>
                   <button
                     type="button"
                     disabled={this.state.switching}
                     onClick={this.handleSignOutAndReset}
-                    className="w-full h-10 inline-flex items-center justify-center gap-2 px-5 text-sm font-medium text-[#1D1D1F] bg-white/80 hover:bg-white border border-black/10 rounded-full transition-all cursor-pointer"
+                    className="h-10 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium text-[#1D1D1F] bg-white/80 hover:bg-white border border-black/10 rounded-full transition-all cursor-pointer"
                   >
-                    <LogOut className="h-4 w-4 text-[#6E6E73]" />
+                    <LogOut className="h-3.5 w-3.5 text-[#6E6E73]" />
                     Sign Out
                   </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={this.handleReset}
-                  className="w-full h-11 inline-flex items-center justify-center gap-2 px-5 text-sm font-semibold bg-[#0071E3] hover:bg-[#0077ED] text-white rounded-full shadow-lg shadow-blue-500/25 transition-all cursor-pointer"
-                >
-                  <RotateCcw className="h-4 w-4" />
-                  Resume Console
-                </button>
+                </div>
               )}
             </div>
           </div>

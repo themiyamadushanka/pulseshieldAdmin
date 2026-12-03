@@ -31,6 +31,7 @@ interface IncidentQueueProps {
   onResetFilters: () => void;
   onDeleteIncident: (id: string) => void;
   onClearResolved: () => void;
+  onOpenDispatchModal: (incident: EmergencyIncident) => void;
 }
 
 const FILTER_TABS: { key: StatusFilter; label: string }[] = [
@@ -94,6 +95,7 @@ export function IncidentQueue({
   onResetFilters,
   onDeleteIncident,
   onClearResolved,
+  onOpenDispatchModal,
 }: IncidentQueueProps) {
   const [confirmClear, setConfirmClear] = useState(false);
 
@@ -289,10 +291,47 @@ export function IncidentQueue({
                       {incident.lat.toFixed(4)}° N, {incident.lng.toFixed(4)}° E
                     </span>
                   </span>
-                  {incident.hospitalEta && (
-                    <span className="font-mono font-semibold text-[#0071E3] whitespace-nowrap shrink-0">
-                      ETA {incident.hospitalEta}
-                    </span>
+                  {incident.status === 'CRITICAL' ? (
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      aria-label={`Dispatch ambulance for ${incident.driverName}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelect(incident.id);
+                        onOpenDispatchModal(incident);
+                      }}
+                      className="h-7 px-3 inline-flex items-center gap-1 text-xs font-semibold text-white bg-[#0071E3] hover:bg-[#0077ED] disabled:opacity-50 rounded-full shadow-sm shadow-blue-500/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Truck className="h-3 w-3" />
+                      Dispatch
+                    </button>
+                  ) : (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {incident.driverStatus &&
+                        incident.driverStatus !== 'DISPATCHED' && (
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold whitespace-nowrap ${
+                              incident.driverStatus === 'COMPLETED'
+                                ? 'bg-emerald-500/15 text-emerald-700'
+                                : incident.driverStatus === 'ARRIVED'
+                                  ? 'bg-indigo-500/15 text-indigo-700'
+                                  : 'bg-[#0071E3]/15 text-[#0071E3]'
+                            }`}
+                          >
+                            {incident.driverStatus === 'EN_ROUTE'
+                              ? 'En Route'
+                              : incident.driverStatus === 'ARRIVED'
+                                ? 'Arrived'
+                                : 'Completed'}
+                          </span>
+                        )}
+                      {incident.hospitalEta && (
+                        <span className="font-mono font-semibold text-[#0071E3] whitespace-nowrap">
+                          ETA {incident.hospitalEta}
+                        </span>
+                      )}
+                    </div>
                   )}
                 </div>
               </div>

@@ -16,43 +16,34 @@ import {
   parseEtaMinutes,
   sanitizeSnapshotBase64,
 } from './dispatch-logic';
-import type { AmbulanceUnit, EmergencyIncident, HospitalFacility } from './types';
+import type { AmbulanceDoc, EmergencyIncident, HospitalFacility } from './types';
 
-const TEST_AMBULANCES: AmbulanceUnit[] = [
+const TEST_AMBULANCES: AmbulanceDoc[] = [
   {
-    id: 'amb_1',
-    callsign: '1990-A',
-    station: 'Station A',
-    district: 'Colombo',
-    status: 'available',
-    crewLead: 'EMT A',
-    lat: 6.915,
-    lng: 79.863,
-    activeEmergencyId: '',
+    ambulanceId: 'amb_1',
+    unitNumber: '1990-A1',
+    driverName: 'EMT A',
+    status: 'FREE',
+    gps: { lat: 6.915, lng: 79.863 },
+    assignedEmergencyId: null,
     updatedAtMs: 1700000000000,
   },
   {
-    id: 'amb_2',
-    callsign: '1990-B',
-    station: 'Station B',
-    district: 'Colombo',
-    status: 'en_route',
-    crewLead: 'EMT B',
-    lat: 6.901,
-    lng: 79.861,
-    activeEmergencyId: 'em_1',
+    ambulanceId: 'amb_2',
+    unitNumber: '1990-B4',
+    driverName: 'EMT B',
+    status: 'ON_TRIP',
+    gps: { lat: 6.901, lng: 79.861 },
+    assignedEmergencyId: 'em_1',
     updatedAtMs: 1700000000000,
   },
   {
-    id: 'amb_3',
-    callsign: '1990-C',
-    station: 'Station C',
-    district: 'Colombo',
-    status: 'available',
-    crewLead: 'EMT C',
-    lat: 6.865,
-    lng: 79.876,
-    activeEmergencyId: '',
+    ambulanceId: 'amb_3',
+    unitNumber: '1990-C2',
+    driverName: 'EMT C',
+    status: 'FREE',
+    gps: { lat: 6.865, lng: 79.876 },
+    assignedEmergencyId: null,
     updatedAtMs: 1700000000000,
   },
 ];
@@ -152,10 +143,10 @@ test('calculateDistanceKm and estimateEtaMinutes return realistic distances', ()
   assert.ok(estimateEtaMinutes(5.6) >= 7 && estimateEtaMinutes(5.6) <= 10);
 });
 
-test('findNearestAvailableAmbulance picks closest available unit and ignores deployed ones', () => {
+test('findNearestAvailableAmbulance picks closest FREE unit and ignores ON_TRIP ones', () => {
   const rec = findNearestAvailableAmbulance(6.901, 79.861, TEST_AMBULANCES);
   assert.ok(rec !== null);
-  assert.equal(rec.unit.id, 'amb_1');
+  assert.equal(rec.unit.ambulanceId, 'amb_1');
 });
 
 test('findRecommendedHospital prefers closest hospital with open trauma bays', () => {
@@ -229,10 +220,14 @@ test('filterAndSortIncidents, computeDashboardKpis, and buildIncidentCsv work wi
   assert.equal(kpis.dispatchedCount, 1);
   assert.equal(kpis.resolvedCount, 1);
   assert.equal(kpis.avgResponseMin, 4);
+  assert.equal(kpis.freeAmbulanceCount, 2);
+  assert.equal(kpis.onTripAmbulanceCount, 1);
 
   const emptyKpis = computeDashboardKpis([], [], []);
   assert.equal(emptyKpis.criticalCount, 0);
   assert.equal(emptyKpis.avgResponseMin, 0);
+  assert.equal(emptyKpis.freeAmbulanceCount, 0);
+  assert.equal(emptyKpis.onTripAmbulanceCount, 0);
 
   const csv = buildIncidentCsv(sorted);
   assert.ok(csv.includes('em_critical,CRITICAL,Driver Two,O-'));

@@ -105,6 +105,18 @@
           "minLength": 1,
           "maxLength": 40,
           "description": "Nullable ETA string set by Hospital ER on dispatch (e.g., '4 mins')."
+        },
+        "assignedAmbulanceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional assigned 1990 ambulance document ID set on dispatch."
+        },
+        "dispatchedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp when ambulance dispatch was confirmed."
         }
       },
       "required": [
@@ -121,65 +133,68 @@
     },
     "Ambulance": {
       "title": "Ambulance",
-      "description": "1990 Suwa Seriya emergency ambulance unit status and GPS coordinates.",
+      "description": "1990 Suwa Seriya live ambulance unit synced with Module 4 Driver App.",
       "type": "object",
       "properties": {
-        "callsign": {
+        "ambulanceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique ambulance document ID."
+        },
+        "unitNumber": {
           "type": "string",
           "minLength": 1,
           "maxLength": 48,
-          "description": "1990 unit radio callsign."
+          "description": "1990 unit callsign (e.g., 1990-A1)."
         },
-        "station": {
+        "driverName": {
           "type": "string",
           "minLength": 1,
           "maxLength": 100,
-          "description": "Home dispatch station."
-        },
-        "district": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "description": "Operating district."
+          "description": "Assigned 1990 ambulance driver name."
         },
         "status": {
           "type": "string",
-          "enum": ["available", "en_route", "on_scene", "at_er"],
-          "description": "Current fleet deployment status."
+          "enum": ["FREE", "ON_TRIP", "IN_TRIP", "OFFLINE"],
+          "description": "Current ambulance dispatch availability."
         },
-        "crewLead": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80,
-          "description": "Lead EMT name."
+        "gps": {
+          "type": "object",
+          "description": "Current ambulance GPS coordinates { lat, lng }."
         },
-        "lat": {
-          "type": "number",
-          "description": "Current latitude."
-        },
-        "lng": {
-          "type": "number",
-          "description": "Current longitude."
-        },
-        "activeEmergencyId": {
+        "assignedEmergencyId": {
           "type": "string",
           "maxLength": 128,
-          "description": "Linked active emergency ID if deployed."
+          "description": "Nullable active emergency document ID when on trip."
+        },
+        "activePatientId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Nullable active patient/emergency document ID synced with Driver App."
+        },
+        "hasUnreadDispatch": {
+          "type": "boolean",
+          "description": "True when a new dispatch mission awaits acknowledgement in the Driver App."
+        },
+        "assignedMission": {
+          "type": "object",
+          "description": "Nullable live mission payload { patientId, patientName, emergencyType, notes?, severity?, lat, lng, assignedAt }."
         },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp of latest status update."
+          "description": "Server timestamp of latest update."
         }
       },
       "required": [
-        "callsign",
-        "station",
-        "district",
+        "ambulanceId",
+        "unitNumber",
+        "driverName",
         "status",
-        "crewLead",
-        "lat",
-        "lng",
+        "gps",
+        "assignedEmergencyId",
         "updatedAt"
       ]
     },

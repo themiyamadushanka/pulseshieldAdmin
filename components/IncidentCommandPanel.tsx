@@ -1,8 +1,7 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Building2,
   Camera,
   Check,
   CheckCircle2,
@@ -11,41 +10,48 @@ import {
   FileText,
   HeartPulse,
   Phone,
+  Plus,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
+  Sparkles,
   Trash2,
   Truck,
 } from 'lucide-react';
 import type {
-  AmbulanceUnit,
+  AllocationRecommendation,
+  AmbulanceDoc,
   EmergencyIncident,
   ErPrepChecklist,
   HospitalFacility,
 } from '@/lib/types';
+import { formatElapsed, formatHospitalEta } from '@/lib/dispatch-logic';
 import {
-  calculateDistanceKm,
-  estimateEtaMinutes,
-  findNearestAvailableAmbulance,
-  findRecommendedHospital,
-  formatElapsed,
-  formatHospitalEta,
-} from '@/lib/dispatch-logic';
+  DRIVER_PROGRESS_STEPS,
+  estimateFallbackEta,
+  getDriverProgressStepIndex,
+  rankFreeAmbulancesByDistance,
+} from '@/lib/fleetUtils';
+import { recommendNearestAmbulance } from '@/lib/geminiAllocator';
 import { StatusPill } from './IncidentQueue';
-import { TacticalRadarMap } from './TacticalRadarMap';
+import { FleetMap } from './FleetMap';
 
 interface IncidentCommandPanelProps {
   incident: EmergencyIncident | null;
-  ambulances: AmbulanceUnit[];
+  ambulances: AmbulanceDoc[];
   hospitals: HospitalFacility[];
   erPrep: ErPrepChecklist;
   nowMs: number;
   busyAction: boolean;
-  onDispatch: (
+  seedingFleet: boolean;
+  onAllocateToDriver: (
     incidentId: string,
-    hospitalEta: string,
-    ambulanceId: string,
-    hospitalId: string
+    ambulance: AmbulanceDoc,
+    estimatedEta: string
   ) => void;
+  onOpenDispatchModal: (incident: EmergencyIncident) => void;
+  onManualDispatch: (incidentId: string, hospitalEta: string) => void;
+  onSeedDemoFleet: () => void;
   onUpdateEta: (incidentId: string, hospitalEta: string) => void;
   onResolve: (incidentId: string) => void;
   onReopen: (incidentId: string) => void;
@@ -62,116 +68,171 @@ const ETA_PRESETS = ['4 mins', '6 mins', '8 mins', '12 mins'];
 export function IncidentCommandPanel({
   incident,
   ambulances,
-  hospitals,
   erPrep,
   nowMs,
   busyAction,
-  onDispatch,
+  seedingFleet,
+  onAllocateToDriver,
+  onOpenDispatchModal,
+  onManualDispatch,
+  onSeedDemoFleet,
   onUpdateEta,
   onResolve,
   onReopen,
   onDelete,
   onToggleChecklist,
 }: IncidentCommandPanelProps) {
-  const recommendedUnit = useMemo(() => {
-    if (!incident) return null;
-    return findNearestAvailableAmbulance(incident.lat, incident.lng, ambulances);
+  const [aiState, setAiState] = useState<{
+    key: string;
+    recommendation: AllocationRecommendation | null;
+    done: boolean;
+  }>({ key: '', recommendation: null, done: true });
+
+  const [manualOverride, setManualOverride] = useState<{
+    incidentId: string;
+    ambulanceId: string;
+  }>({ incidentId: '', ambulanceId: '' });
+
+  const [manualEtaText, setManualEtaText] = useState<{
+    incidentId: string;
+    eta: string;
+  }>({ incidentId: '', eta: '5 mins' });
+
+  const [aiRunCounter, setAiRunCounter] = useState(0);
+
+  const rankedFree = useMemo(() => {
+    if (!incident) return [];
+    return rankFreeAmbulancesByDistance(incident.lat, incident.lng, ambulances);
   }, [incident, ambulances]);
 
-  const recommendedHospital = useMemo(() => {
-    if (!incident) return null;
-    return findRecommendedHospital(incident.lat, incident.lng, hospitals);
-  }, [incident, hospitals]);
-
-  const [manualSelection, setManualSelection] = useState<{
-    incidentId: string;
-    ambId?: string;
-    hospId?: string;
-    etaText?: string;
-  }>({ incidentId: '' });
-
-  const selectedAmbId = !incident
-    ? ''
-    : (manualSelection.incidentId === incident.id && manualSelection.ambId) ||
-      recommendedUnit?.unit.id ||
-      ambulances[0]?.id ||
-      '';
-
-  const selectedHospId = !incident
-    ? ''
-    : (manualSelection.incidentId === incident.id && manualSelection.hospId) ||
-      recommendedHospital?.hospital.id ||
-      hospitals[0]?.id ||
-      '';
-
-  const activeAmbulance =
-    ambulances.find((a) => a.id === selectedAmbId) || null;
-  const activeHospital =
-    hospitals.find((h) => h.id === selectedHospId) || null;
-
-  const computedEtaText = useMemo(() => {
-    if (!incident) return '4 mins';
-    if (activeAmbulance) {
-      const mins = estimateEtaMinutes(
-        calculateDistanceKm(
-          incident.lat,
-          incident.lng,
-          activeAmbulance.lat,
-          activeAmbulance.lng
+  const freeFleetKey = useMemo(
+    () =>
+      rankedFree
+        .map(
+          (r) =>
+            `${r.ambulance.ambulanceId}:${r.ambulance.gps.lat.toFixed(3)},${r.ambulance.gps.lng.toFixed(3)}`
         )
-      );
-      return formatHospitalEta(mins);
+        .join('|'),
+    [rankedFree]
+  );
+
+  const analysisKey =
+    incident && incident.status === 'CRITICAL' && rankedFree.length > 0
+      ? `${incident.id}::${freeFleetKey}::${aiRunCounter}`
+      : '';
+
+  const incidentRef = useRef(incident);
+  const ambulancesRef = useRef(ambulances);
+  useEffect(() => {
+    incidentRef.current = incident;
+    ambulancesRef.current = ambulances;
+  }, [incident, ambulances]);
+
+  // Auto-run Gemini AI nearest-ambulance recommendation when a CRITICAL incident is selected
+  useEffect(() => {
+    if (!analysisKey || !incidentRef.current) return;
+
+    const controller = new AbortController();
+    const targetIncident = incidentRef.current;
+    const targetFleet = ambulancesRef.current;
+
+    void recommendNearestAmbulance(
+      targetIncident,
+      targetFleet,
+      controller.signal
+    ).then((result) => {
+      if (controller.signal.aborted) return;
+      setAiState({
+        key: analysisKey,
+        recommendation: result,
+        done: true,
+      });
+    });
+
+    return () => {
+      controller.abort();
+    };
+  }, [analysisKey]);
+
+  const isAnalyzing =
+    Boolean(analysisKey) && aiState.key !== analysisKey;
+
+  const activeRecommendation: AllocationRecommendation | null =
+    analysisKey && aiState.key === analysisKey ? aiState.recommendation : null;
+
+  const nearestFallback = rankedFree[0] ?? null;
+
+  const selectedAmbulanceId = useMemo(() => {
+    if (!incident) return '';
+    if (
+      manualOverride.incidentId === incident.id &&
+      rankedFree.some((r) => r.ambulance.ambulanceId === manualOverride.ambulanceId)
+    ) {
+      return manualOverride.ambulanceId;
     }
-    return '4 mins';
-  }, [incident, activeAmbulance]);
+    if (
+      activeRecommendation &&
+      rankedFree.some(
+        (r) =>
+          r.ambulance.ambulanceId ===
+          activeRecommendation.recommendedAmbulanceId
+      )
+    ) {
+      return activeRecommendation.recommendedAmbulanceId;
+    }
+    return nearestFallback?.ambulance.ambulanceId ?? '';
+  }, [incident, manualOverride, rankedFree, activeRecommendation, nearestFallback]);
 
-  const selectedEtaText = !incident
-    ? '4 mins'
-    : (manualSelection.incidentId === incident.id &&
-        manualSelection.etaText !== undefined
-        ? manualSelection.etaText
-        : incident.hospitalEta || computedEtaText);
+  const selectedRanked =
+    rankedFree.find((r) => r.ambulance.ambulanceId === selectedAmbulanceId) ??
+    nearestFallback;
 
-  const setSelectedAmbId = (ambId: string) => {
+  const isUsingAiRecommendation =
+    Boolean(activeRecommendation) &&
+    selectedRanked?.ambulance.ambulanceId ===
+      activeRecommendation?.recommendedAmbulanceId;
+
+  const displayEta = selectedRanked
+    ? isUsingAiRecommendation && activeRecommendation
+      ? activeRecommendation.estimatedEta
+      : estimateFallbackEta(selectedRanked.distanceKm)
+    : manualEtaText.incidentId === incident?.id
+      ? manualEtaText.eta
+      : '5 mins';
+
+  const assignedOnTripUnit = useMemo(() => {
+    if (!incident) return null;
+    return (
+      ambulances.find(
+        (a) =>
+          (a.assignedEmergencyId === incident.id ||
+            a.activePatientId === incident.id) &&
+          (a.status === 'ON_TRIP' || a.status === 'IN_TRIP')
+      ) ?? null
+    );
+  }, [incident, ambulances]);
+
+  const handleSelectAmbulance = (ambulanceId: string) => {
     if (!incident) return;
-    setManualSelection((prev) => ({
-      incidentId: incident.id,
-      hospId: prev.incidentId === incident.id ? prev.hospId : undefined,
-      etaText: prev.incidentId === incident.id ? prev.etaText : undefined,
-      ambId,
-    }));
+    setManualOverride({ incidentId: incident.id, ambulanceId });
   };
 
-  const setSelectedHospId = (hospId: string) => {
+  const handleRerunAi = () => {
     if (!incident) return;
-    setManualSelection((prev) => ({
-      incidentId: incident.id,
-      ambId: prev.incidentId === incident.id ? prev.ambId : undefined,
-      etaText: prev.incidentId === incident.id ? prev.etaText : undefined,
-      hospId,
-    }));
-  };
-
-  const setSelectedEtaText = (etaText: string) => {
-    if (!incident) return;
-    setManualSelection((prev) => ({
-      incidentId: incident.id,
-      ambId: prev.incidentId === incident.id ? prev.ambId : undefined,
-      hospId: prev.incidentId === incident.id ? prev.hospId : undefined,
-      etaText: etaText.slice(0, 40),
-    }));
+    setManualOverride({ incidentId: '', ambulanceId: '' });
+    setAiRunCounter((c) => c + 1);
   };
 
   if (!incident) {
     return (
       <section className="bg-white/70 backdrop-blur-2xl border border-white/80 shadow-[0_8px_32px_rgba(0,0,0,0.04)] rounded-3xl p-10 flex flex-col items-center justify-center text-center min-h-[360px]">
         <ShieldAlert className="h-9 w-9 text-[#6E6E73]/50 mb-3" />
-        <h2 className="text-base font-semibold text-[#1D1D1F]">No Active Alert</h2>
+        <h2 className="text-base font-semibold text-[#1D1D1F]">
+          No Active Alert
+        </h2>
       </section>
     );
   }
-
-  const availableUnits = ambulances.filter((a) => a.status === 'available');
 
   const panelBorderTone =
     incident.status === 'CRITICAL'
@@ -186,8 +247,16 @@ export function IncidentCommandPanel({
     checked: boolean;
   }[] = [
     { key: 'erBayReserved', label: 'Trauma Bay', checked: erPrep.erBayReserved },
-    { key: 'bloodCrossMatch', label: `Blood ${incident.bloodType}`, checked: erPrep.bloodCrossMatch },
-    { key: 'surgeryStandby', label: 'Surgery Team', checked: erPrep.surgeryStandby },
+    {
+      key: 'bloodCrossMatch',
+      label: `Blood ${incident.bloodType}`,
+      checked: erPrep.bloodCrossMatch,
+    },
+    {
+      key: 'surgeryStandby',
+      label: 'Surgery Team',
+      checked: erPrep.surgeryStandby,
+    },
     { key: 'iceNotified', label: 'ICE Notified', checked: erPrep.iceNotified },
   ];
 
@@ -222,143 +291,278 @@ export function IncidentCommandPanel({
         </div>
       </div>
 
-      {/* 1-Click 2-Way Dispatch Action Bar */}
+      {/* AI Smart Allocation & 1-Click Driver Allocation */}
       <div className="pt-4 border-t border-black/[0.06]">
         {incident.status === 'CRITICAL' ? (
-          <div className="flex flex-col gap-3">
-            {(ambulances.length > 0 || hospitals.length > 0) && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {ambulances.length > 0 && (
-                  <label className="flex flex-col gap-1.5">
-                    <span className="text-xs font-medium text-[#6E6E73] inline-flex items-center gap-1.5">
-                      <Truck className="h-3.5 w-3.5 text-[#0071E3]" />
-                      1990 Unit
-                    </span>
-                    <select
-                      value={selectedAmbId}
-                      onChange={(e) => setSelectedAmbId(e.target.value)}
-                      aria-label="Select 1990 ambulance unit"
-                      className="h-10 px-3.5 text-sm font-medium text-[#1D1D1F] bg-white/80 border border-black/10 rounded-2xl focus:outline-none focus:ring-2 focus:ring-[#0071E3]/40"
-                    >
-                      {(availableUnits.length > 0 ? availableUnits : ambulances).map((unit) => {
-                        const dist = calculateDistanceKm(
-                          incident.lat,
-                          incident.lng,
-                          unit.lat,
-                          unit.lng
-                        );
-                        return (
-                          <option key={unit.id} value={unit.id}>
-                            {unit.callsign} ({dist.toFixed(1)} km)
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </label>
-                )}
-
-                {hospitals.length > 0 && (
-                  <label className="flex flex-col gap-1.5">
-                    <span className="text-xs font-medium text-[#6E6E73] inline-flex items-center gap-1.5">
-                      <Building2 className="h-3.5 w-3.5 text-emerald-600" />
-                      Hospital ER
-                    </span>
-                    <select
-                      value={selectedHospId}
-                      onChange={(e) => setSelectedHospId(e.target.value)}
-                      aria-label="Select destination hospital"
-                      className="h-10 px-3.5 text-sm font-medium text-[#1D1D1F] bg-white/80 border border-black/10 rounded-2xl focus:outline-none focus:ring-2 focus:ring-[#0071E3]/40"
-                    >
-                      {hospitals.map((h) => (
-                        <option key={h.id} value={h.id}>
-                          {h.name} ({h.traumaBaysAvailable}/{h.traumaBaysTotal})
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+          <div
+            aria-label="AI Smart Allocation Panel"
+            className="rounded-2xl p-4 bg-gradient-to-br from-white/90 via-blue-50/40 to-white/80 backdrop-blur-xl border border-blue-200/60 shadow-[0_6px_24px_rgba(0,113,227,0.07)] flex flex-col gap-3"
+          >
+            {/* Panel Header + Re-run Gemini AI */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                {isAnalyzing ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#0071E3]/10 text-[#0071E3] border border-[#0071E3]/25">
+                    <Sparkles className="h-3.5 w-3.5 animate-pulse" />
+                    Analyzing 1990 Fleet…
+                  </span>
+                ) : activeRecommendation?.source === 'gemini' &&
+                  isUsingAiRecommendation ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-[#0071E3]/10 text-[#0071E3] border border-[#0071E3]/25">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Gemini AI Recommended
+                  </span>
+                ) : selectedRanked ? (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-700 border border-emerald-400/35">
+                    <Truck className="h-3.5 w-3.5" />
+                    {isUsingAiRecommendation
+                      ? 'Haversine Nearest'
+                      : 'Manual Unit Override'}
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-700 border border-amber-400/35">
+                    <Truck className="h-3.5 w-3.5" />
+                    No Free 1990 Units Online
+                  </span>
                 )}
               </div>
-            )}
 
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-xs font-medium text-[#6E6E73] mr-1">ETA</span>
-                {ETA_PRESETS.map((preset) => {
-                  const active = selectedEtaText === preset;
-                  return (
+              {rankedFree.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isAnalyzing || busyAction}
+                  onClick={handleRerunAi}
+                  className="h-7 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-[#0071E3] bg-white/85 hover:bg-white disabled:opacity-50 border border-blue-200/80 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${isAnalyzing ? 'animate-spin' : ''}`}
+                  />
+                  Re-run Gemini AI
+                </button>
+              )}
+            </div>
+
+            {selectedRanked ? (
+              <>
+                {/* Bold Recommendation Readout + 1-Click Allocate CTA */}
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-base sm:text-lg font-bold text-[#1D1D1F] tracking-tight tabular-nums">
+                      {selectedRanked.ambulance.unitNumber} • {displayEta} ETA •{' '}
+                      {selectedRanked.distanceKm.toFixed(1)} km away
+                    </div>
+                    <p className="text-xs text-[#6E6E73] truncate mt-0.5">
+                      {isUsingAiRecommendation && activeRecommendation
+                        ? activeRecommendation.reason
+                        : `${selectedRanked.ambulance.driverName} · Ready for immediate dispatch`}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => onOpenDispatchModal(incident)}
+                      className="h-10 px-5 inline-flex items-center justify-center gap-2 text-sm font-semibold bg-[#2563EB] hover:bg-blue-700 disabled:opacity-50 text-white rounded-full shadow-lg shadow-blue-600/25 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Truck className="h-4 w-4" />
+                      Dispatch
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() =>
+                        onAllocateToDriver(
+                          incident.id,
+                          selectedRanked.ambulance,
+                          displayEta
+                        )
+                      }
+                      className="h-10 px-4 inline-flex items-center justify-center gap-1.5 text-xs font-semibold bg-white/90 hover:bg-white disabled:opacity-50 text-[#0071E3] border border-blue-200/80 rounded-full transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      Quick Allocate {selectedRanked.ambulance.unitNumber}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Compact Horizontal Pill Selector to Override with Any FREE Ambulance */}
+                {rankedFree.length > 1 && (
+                  <div
+                    role="group"
+                    aria-label="Select FREE 1990 ambulance"
+                    className="flex items-center gap-1.5 overflow-x-auto pt-2 border-t border-black/[0.06]"
+                  >
+                    <span className="text-[11px] font-medium text-[#6E6E73] shrink-0 mr-1">
+                      Free Units:
+                    </span>
+                    {rankedFree.map((entry) => {
+                      const active =
+                        entry.ambulance.ambulanceId ===
+                        selectedRanked.ambulance.ambulanceId;
+                      return (
+                        <button
+                          key={entry.ambulance.ambulanceId}
+                          type="button"
+                          onClick={() =>
+                            handleSelectAmbulance(entry.ambulance.ambulanceId)
+                          }
+                          className={`h-7 px-3 rounded-full text-xs font-medium transition-all whitespace-nowrap shrink-0 tabular-nums cursor-pointer ${
+                            active
+                              ? 'bg-[#1D1D1F] text-white'
+                              : 'bg-white/80 hover:bg-white text-[#6E6E73] hover:text-[#1D1D1F] border border-black/8'
+                          }`}
+                        >
+                          {entry.ambulance.unitNumber} ·{' '}
+                          {entry.distanceKm.toFixed(1)} km
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            ) : (
+              /* Fallback when no FREE units exist yet: quick Seed Demo Fleet or Manual ETA Dispatch */
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={seedingFleet}
+                    onClick={onSeedDemoFleet}
+                    className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-400/45 rounded-full transition-colors cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {seedingFleet ? 'Seeding…' : 'Seed Demo Fleet'}
+                  </button>
+                  {ETA_PRESETS.map((preset) => (
                     <button
                       key={preset}
                       type="button"
-                      onClick={() => setSelectedEtaText(preset)}
-                      className={`h-8 px-3 text-xs font-medium rounded-full transition-all cursor-pointer ${
-                        active
+                      onClick={() =>
+                        setManualEtaText({ incidentId: incident.id, eta: preset })
+                      }
+                      className={`h-8 px-2.5 text-xs font-medium rounded-full transition-all cursor-pointer ${
+                        displayEta === preset
                           ? 'bg-[#1D1D1F] text-white'
-                          : 'bg-white/70 hover:bg-white text-[#6E6E73] border border-black/5'
+                          : 'bg-white/75 text-[#6E6E73] border border-black/5'
                       }`}
                     >
                       {preset}
                     </button>
-                  );
-                })}
-                <input
-                  type="text"
-                  maxLength={40}
-                  value={selectedEtaText}
-                  onChange={(e) => setSelectedEtaText(e.target.value)}
-                  aria-label="Hospital ETA"
-                  placeholder="4 mins"
-                  className="h-8 w-24 px-3 text-xs font-medium text-[#1D1D1F] bg-white/80 border border-black/10 rounded-full focus:outline-none focus:ring-2 focus:ring-[#0071E3]/40"
-                />
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() => onOpenDispatchModal(incident)}
+                    className="h-9 px-5 inline-flex items-center justify-center gap-1.5 text-xs font-semibold bg-[#2563EB] hover:bg-blue-700 disabled:opacity-50 text-white rounded-full shadow-md shadow-blue-600/20 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Truck className="h-3.5 w-3.5" />
+                    Dispatch
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() =>
+                      onManualDispatch(incident.id, formatHospitalEta(displayEta))
+                    }
+                    className="h-9 px-4 inline-flex items-center justify-center gap-1.5 text-xs font-semibold bg-white/85 hover:bg-white disabled:opacity-50 text-[#0071E3] border border-blue-200/80 rounded-full transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Manual ETA
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        ) : incident.status === 'DISPATCHED' ? (
+          <div className="flex flex-col gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {(assignedOnTripUnit || incident.assignedUnitId) && (
+                  <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-[#0071E3]/10 text-[#0071E3] border border-[#0071E3]/25">
+                    <Truck className="h-3.5 w-3.5" />
+                    {assignedOnTripUnit?.unitNumber || incident.assignedUnitId} •{' '}
+                    {incident.driverStatus === 'ARRIVED'
+                      ? 'Arrived'
+                      : incident.driverStatus === 'COMPLETED'
+                        ? 'Completed'
+                        : incident.driverStatus === 'EN_ROUTE'
+                          ? 'En Route'
+                          : 'Dispatched'}
+                  </span>
+                )}
+                <span className="text-sm font-semibold text-[#1D1D1F]">
+                  ETA {incident.hospitalEta || 'En Route'}
+                </span>
+                <div className="flex items-center gap-1">
+                  {['2 mins', '4 mins', '8 mins'].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      disabled={busyAction || incident.hospitalEta === preset}
+                      onClick={() => onUpdateEta(incident.id, preset)}
+                      className="h-7 px-2.5 text-xs font-medium text-[#6E6E73] hover:text-[#1D1D1F] bg-white/70 hover:bg-white disabled:opacity-40 border border-black/5 rounded-full transition-colors cursor-pointer"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <button
                 type="button"
                 disabled={busyAction}
-                onClick={() =>
-                  onDispatch(
-                    incident.id,
-                    formatHospitalEta(selectedEtaText),
-                    selectedAmbId,
-                    selectedHospId
-                  )
-                }
-                className="h-10 px-6 inline-flex items-center justify-center gap-2 text-sm font-semibold bg-[#0071E3] hover:bg-[#0077ED] disabled:opacity-50 text-white rounded-full shadow-lg shadow-blue-500/25 transition-all whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={() => onResolve(incident.id)}
+                className="h-10 px-5 inline-flex items-center gap-2 text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-full shadow-lg shadow-emerald-600/20 transition-all whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Truck className="h-4 w-4" />
-                Dispatch 1990
+                <CheckCircle2 className="h-4 w-4" />
+                Resolve
               </button>
             </div>
-          </div>
-        ) : incident.status === 'DISPATCHED' ? (
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-[#0071E3]">
-                ETA {incident.hospitalEta || 'En Route'}
-              </span>
-              <div className="flex items-center gap-1">
-                {['2 mins', '4 mins', '8 mins'].map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    disabled={busyAction || incident.hospitalEta === preset}
-                    onClick={() => onUpdateEta(incident.id, preset)}
-                    className="h-7 px-2.5 text-xs font-medium text-[#6E6E73] hover:text-[#1D1D1F] bg-white/70 hover:bg-white disabled:opacity-40 border border-black/5 rounded-full transition-colors cursor-pointer"
-                  >
-                    {preset}
-                  </button>
-                ))}
-              </div>
-            </div>
 
-            <button
-              type="button"
-              disabled={busyAction}
-              onClick={() => onResolve(incident.id)}
-              className="h-10 px-5 inline-flex items-center gap-2 text-sm font-semibold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-full shadow-lg shadow-emerald-600/20 transition-all whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <CheckCircle2 className="h-4 w-4" />
-              Resolve
-            </button>
+            {/* Live Module 4 Driver Progress Stepper (patients/{patientId}.status) */}
+            {(() => {
+              const activeStep = getDriverProgressStepIndex(
+                incident.driverStatus ?? 'DISPATCHED'
+              );
+              return (
+                <div
+                  aria-label="Live ambulance driver progress"
+                  className="grid grid-cols-4 gap-1.5 rounded-2xl bg-white/65 border border-black/[0.06] p-2.5"
+                >
+                  {DRIVER_PROGRESS_STEPS.map((step, idx) => {
+                    const reached = idx <= activeStep;
+                    const current = idx === activeStep;
+                    return (
+                      <div
+                        key={step.status}
+                        className={`flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-xl text-xs font-semibold transition-all ${
+                          current
+                            ? step.status === 'COMPLETED'
+                              ? 'bg-emerald-600 text-white shadow-sm'
+                              : 'bg-[#0071E3] text-white shadow-sm'
+                            : reached
+                              ? 'bg-emerald-500/15 text-emerald-800'
+                              : 'text-[#6E6E73]/70'
+                        }`}
+                      >
+                        <span
+                          className={`h-2 w-2 rounded-full shrink-0 ${
+                            current
+                              ? 'bg-white'
+                              : reached
+                                ? 'bg-emerald-600'
+                                : 'bg-black/15'
+                          }`}
+                        />
+                        <span className="truncate">{step.label}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           </div>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -389,7 +593,7 @@ export function IncidentCommandPanel({
         )}
       </div>
 
-      {/* Patient Medical ID, Triage Brief, Live Snapshot & GPS */}
+      {/* Patient Medical ID, Triage Brief, Live Snapshot & Live 1990 Fleet Map */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-black/[0.06]">
         {/* Left: Medical ID + Triage Brief */}
         <div className="flex flex-col gap-4 min-w-0">
@@ -416,7 +620,9 @@ export function IncidentCommandPanel({
                       className="inline-flex items-center gap-1 px-2.5 py-0.5 text-xs font-medium text-[#0071E3] bg-[#0071E3]/10 hover:bg-[#0071E3]/15 rounded-full transition-colors tabular-nums max-w-full truncate"
                     >
                       <Phone className="h-3 w-3 shrink-0" />
-                      <span className="truncate">{incident.emergencyContact}</span>
+                      <span className="truncate">
+                        {incident.emergencyContact}
+                      </span>
                     </a>
                   ) : (
                     <span className="text-sm font-medium text-[#1D1D1F] truncate block">
@@ -453,7 +659,7 @@ export function IncidentCommandPanel({
           )}
         </div>
 
-        {/* Right: Live Camera Snapshot + GPS Map */}
+        {/* Right: Live Camera Snapshot + Interactive Multi-Pin Leaflet Fleet Map */}
         <div className="flex flex-col gap-4 md:border-l md:border-black/[0.06] md:pl-6 min-w-0">
           {incident.snapshotBase64 && (
             <div className="space-y-2">
@@ -465,15 +671,18 @@ export function IncidentCommandPanel({
               <img
                 src={incident.snapshotBase64}
                 alt={`Camera snapshot for ${incident.driverName}`}
-                className="w-full h-44 object-cover rounded-2xl border border-black/[0.06] bg-black/5"
+                className="w-full h-40 object-cover rounded-2xl border border-black/[0.06] bg-black/5"
               />
             </div>
           )}
 
-          <TacticalRadarMap
+          <FleetMap
             incident={incident}
-            ambulance={activeAmbulance}
-            hospital={activeHospital}
+            ambulances={ambulances}
+            selectedAmbulanceId={selectedAmbulanceId}
+            onSelectAmbulance={handleSelectAmbulance}
+            onSeedDemoFleet={onSeedDemoFleet}
+            seedingFleet={seedingFleet}
           />
         </div>
       </div>
@@ -483,7 +692,8 @@ export function IncidentCommandPanel({
         <div className="flex items-center justify-between mb-2.5">
           <span className="text-xs font-semibold text-[#6E6E73]">ER Prep</span>
           <span className="text-xs font-mono tabular-nums text-[#6E6E73]">
-            {checklistItems.filter((c) => c.checked).length}/{checklistItems.length}
+            {checklistItems.filter((c) => c.checked).length}/
+            {checklistItems.length}
           </span>
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
@@ -492,7 +702,9 @@ export function IncidentCommandPanel({
               key={item.key}
               type="button"
               aria-pressed={item.checked}
-              onClick={() => onToggleChecklist(incident.id, item.key, !item.checked)}
+              onClick={() =>
+                onToggleChecklist(incident.id, item.key, !item.checked)
+              }
               className={`h-9 px-3 rounded-2xl text-xs font-medium border transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
                 item.checked
                   ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-800'

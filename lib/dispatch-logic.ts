@@ -1,5 +1,5 @@
 import type {
-  AmbulanceUnit,
+  AmbulanceDoc,
   BloodType,
   EmergencyIncident,
   EmergencyStatus,
@@ -94,17 +94,22 @@ export function parseEtaMinutes(hospitalEta: string | null | undefined): number 
 export function findNearestAvailableAmbulance(
   lat: number,
   lng: number,
-  ambulances: AmbulanceUnit[]
-): { unit: AmbulanceUnit; distanceKm: number; etaMinutes: number } | null {
-  const available = ambulances.filter((u) => u.status === 'available');
+  ambulances: AmbulanceDoc[]
+): { unit: AmbulanceDoc; distanceKm: number; etaMinutes: number } | null {
+  const available = ambulances.filter((u) => u.status === 'FREE');
   if (available.length === 0) return null;
 
   let best = available[0];
-  let bestDist = calculateDistanceKm(lat, lng, best.lat, best.lng);
+  let bestDist = calculateDistanceKm(lat, lng, best.gps.lat, best.gps.lng);
 
   for (let i = 1; i < available.length; i++) {
     const candidate = available[i];
-    const dist = calculateDistanceKm(lat, lng, candidate.lat, candidate.lng);
+    const dist = calculateDistanceKm(
+      lat,
+      lng,
+      candidate.gps.lat,
+      candidate.gps.lng
+    );
     if (dist < bestDist) {
       best = candidate;
       bestDist = dist;
@@ -286,6 +291,11 @@ export function normalizeEmergencyDoc(
     hospitalEta: rawEta,
     etaMinutes: parseEtaMinutes(rawEta),
     timestampMs,
+    assignedAmbulanceId:
+      typeof raw.assignedAmbulanceId === 'string' &&
+      raw.assignedAmbulanceId.trim().length > 0
+        ? raw.assignedAmbulanceId.trim().slice(0, 128)
+        : null,
   };
 }
 
@@ -329,7 +339,7 @@ export function filterAndSortIncidents(
  */
 export function computeDashboardKpis(
   incidents: EmergencyIncident[],
-  ambulances: AmbulanceUnit[],
+  ambulances: AmbulanceDoc[],
   hospitals: HospitalFacility[]
 ) {
   const criticalCount = incidents.filter((i) => i.status === 'CRITICAL').length;
@@ -345,9 +355,11 @@ export function computeDashboardKpis(
       ? Math.round((activeEtas.reduce((sum, v) => sum + v, 0) / activeEtas.length) * 10) / 10
       : 0;
 
-  const activeFleetUnits = ambulances.filter(
-    (a) => a.status === 'en_route' || a.status === 'on_scene'
+  const freeAmbulanceCount = ambulances.filter((a) => a.status === 'FREE').length;
+  const onTripAmbulanceCount = ambulances.filter(
+    (a) => a.status === 'ON_TRIP' || a.status === 'IN_TRIP'
   ).length;
+  const activeFleetUnits = onTripAmbulanceCount;
   const openTraumaBays = hospitals.reduce((sum, h) => sum + h.traumaBaysAvailable, 0);
   const totalTraumaBays = hospitals.reduce((sum, h) => sum + h.traumaBaysTotal, 0);
 
@@ -356,6 +368,8 @@ export function computeDashboardKpis(
     dispatchedCount,
     resolvedCount,
     avgResponseMin,
+    freeAmbulanceCount,
+    onTripAmbulanceCount,
     activeFleetUnits,
     openTraumaBays,
     totalTraumaBays,

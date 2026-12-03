@@ -32,6 +32,10 @@ const PulseShieldApp = dynamic(() => import('./PulseShieldApp'), {
   ),
 });
 
-export function PulseShieldClientRoot() {
-  return <PulseShieldApp />;
+export function PulseShieldClientRoot({
+  googleMapsApiKey = '',
+}: {
+  googleMapsApiKey?: string;
+}) {
+  return <PulseShieldApp googleMapsApiKey={googleMapsApiKey} />;
 }

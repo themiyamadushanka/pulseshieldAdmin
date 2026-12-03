@@ -71,7 +71,7 @@ service cloud.firestore {
 
     function isValidEmergency(data) {
       return data.keys().hasAll(['driverId', 'driverName', 'snapshotBase64', 'gps', 'medicalProfile', 'triageBrief', 'timestamp', 'status', 'hospitalEta']) &&
-        data.keys().hasOnly(['driverId', 'driverName', 'snapshotBase64', 'gps', 'medicalProfile', 'triageBrief', 'timestamp', 'status', 'hospitalEta']) &&
+        data.keys().hasOnly(['driverId', 'driverName', 'snapshotBase64', 'gps', 'medicalProfile', 'triageBrief', 'timestamp', 'status', 'hospitalEta', 'assignedAmbulanceId', 'dispatchedAt']) &&
         isValidId(data.driverId) &&
         data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
         data.snapshotBase64 is string && data.snapshotBase64.size() <= 200000 &&
@@ -81,28 +81,50 @@ service cloud.firestore {
         data.timestamp is timestamp &&
         data.status is string && data.status.size() <= 20 &&
         data.status in ['CRITICAL', 'DISPATCHED', 'RESOLVED'] &&
-        (data.hospitalEta == null || (data.hospitalEta is string && data.hospitalEta.size() >= 1 && data.hospitalEta.size() <= 40));
+        (data.hospitalEta == null || (data.hospitalEta is string && data.hospitalEta.size() >= 1 && data.hospitalEta.size() <= 40)) &&
+        (!('assignedAmbulanceId' in data) || data.assignedAmbulanceId == null || isValidId(data.assignedAmbulanceId)) &&
+        (!('dispatchedAt' in data) || data.dispatchedAt == null || data.dispatchedAt is timestamp);
+    }
+
+    function isValidAssignedMission(mission) {
+      return mission is map &&
+        mission.keys().hasAll(['patientId', 'patientName', 'emergencyType', 'lat', 'lng', 'assignedAt']) &&
+        mission.keys().hasOnly(['patientId', 'patientName', 'emergencyType', 'notes', 'severity', 'lat', 'lng', 'assignedAt']) &&
+        isValidId(mission.patientId) &&
+        mission.patientName is string && mission.patientName.size() >= 1 && mission.patientName.size() <= 100 &&
+        mission.emergencyType is string && mission.emergencyType.size() >= 1 && mission.emergencyType.size() <= 160 &&
+        (!('notes' in mission) || (mission.notes is string && mission.notes.size() <= 600)) &&
+        (!('severity' in mission) || (mission.severity is string && mission.severity.size() <= 32)) &&
+        mission.lat is number && mission.lat >= -90 && mission.lat <= 90 &&
+        mission.lng is number && mission.lng >= -180 && mission.lng <= 180 &&
+        mission.assignedAt is number && mission.assignedAt > 0;
     }
 
     function isValidAmbulance(data) {
-      return data.keys().hasAll([
-          'callsign', 'station', 'district', 'status',
-          'crewLead', 'lat', 'lng', 'updatedAt'
-        ]) &&
+      return data.keys().hasAll(['driverName', 'status']) &&
         data.keys().hasOnly([
-          'callsign', 'station', 'district', 'status',
-          'crewLead', 'lat', 'lng', 'activeEmergencyId', 'updatedAt'
+          'ambulanceId', 'unitId', 'unitNumber', 'userId', 'driverName', 'status',
+          'gps', 'lat', 'lng', 'assignedEmergencyId', 'activePatientId',
+          'hasUnreadDispatch', 'assignedMission', 'updatedAt', 'lastUpdated'
         ]) &&
-        data.callsign is string && data.callsign.size() >= 1 && data.callsign.size() <= 48 &&
-        data.station is string && data.station.size() >= 1 && data.station.size() <= 100 &&
-        data.district is string && data.district.size() >= 1 && data.district.size() <= 64 &&
+        (!('ambulanceId' in data) || isValidId(data.ambulanceId)) &&
+        (!('unitId' in data) || (data.unitId is string && data.unitId.size() >= 1 && data.unitId.size() <= 48)) &&
+        (!('unitNumber' in data) || (data.unitNumber is string && data.unitNumber.size() >= 1 && data.unitNumber.size() <= 48)) &&
+        (!('userId' in data) || data.userId == null || (data.userId is string && data.userId.size() <= 128)) &&
+        data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
         data.status is string && data.status.size() <= 16 &&
-        data.status in ['available', 'en_route', 'on_scene', 'at_er'] &&
-        data.crewLead is string && data.crewLead.size() >= 1 && data.crewLead.size() <= 80 &&
-        data.lat is number && data.lat >= -90 && data.lat <= 90 &&
-        data.lng is number && data.lng >= -180 && data.lng <= 180 &&
-        (!('activeEmergencyId' in data) || (data.activeEmergencyId is string && data.activeEmergencyId.size() <= 128)) &&
-        data.updatedAt is timestamp;
+        data.status in ['FREE', 'ON_TRIP', 'IN_TRIP', 'OFFLINE'] &&
+        (!('gps' in data) || isValidGps(data.gps)) &&
+        (!('lat' in data) || (data.lat is number && data.lat >= -90 && data.lat <= 90)) &&
+        (!('lng' in data) || (data.lng is number && data.lng >= -180 && data.lng <= 180)) &&
+        (('gps' in data) || ('lat' in data && 'lng' in data)) &&
+        (!('assignedEmergencyId' in data) || data.assignedEmergencyId == null || isValidId(data.assignedEmergencyId)) &&
+        (!('activePatientId' in data) || data.activePatientId == null || isValidId(data.activePatientId)) &&
+        (!('hasUnreadDispatch' in data) || data.hasUnreadDispatch is bool) &&
+        (!('assignedMission' in data) || data.assignedMission == null || isValidAssignedMission(data.assignedMission)) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp) &&
+        (!('lastUpdated' in data) || data.lastUpdated is timestamp) &&
+        (('updatedAt' in data) || ('lastUpdated' in data));
     }
 
     function isValidHospital(data) {
@@ -156,10 +178,8 @@ service cloud.firestore {
     }
 
     match /emergencies/{docId} {
-      allow get: if isValidId(docId) && isVerifiedUser() &&
-        (existing().driverId == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser() &&
-        (resource.data.driverId == request.auth.uid || isBootstrappedAdmin());
+      allow get: if isValidId(docId) && isVerifiedUser();
+      allow list: if isVerifiedUser();
       allow create: if isValidId(docId) && isVerifiedUser() &&
         isValidEmergency(incoming()) &&
         incoming().driverId == request.auth.uid &&
@@ -171,60 +191,59 @@ service cloud.firestore {
         incoming().driverId == existing().driverId &&
         incoming().timestamp == existing().timestamp &&
         (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'hospitalEta'])) ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'hospitalEta', 'assignedAmbulanceId', 'dispatchedAt']) &&
+            (!('dispatchedAt' in incoming().diff(existing()).affectedKeys()) || incoming().dispatchedAt == null || incoming().dispatchedAt == request.time)
+          ) ||
           (existing().driverId == request.auth.uid && existing().status != 'RESOLVED' && incoming().status == 'RESOLVED' && incoming().diff(existing()).affectedKeys().hasOnly(['status']))
         );
       allow delete: if isValidId(docId) && isVerifiedUser() &&
-        isAdmin() &&
         existing().status == 'RESOLVED';
     }
 
     match /ambulances/{ambulanceId} {
-      allow get: if isVerifiedUser() && isValidId(ambulanceId) && isAdmin();
-      allow list: if isBootstrappedAdmin();
-      allow create: if isVerifiedUser() &&
-        isValidId(ambulanceId) &&
+      allow get: if isValidId(ambulanceId) && isVerifiedUser();
+      allow list: if isVerifiedUser();
+      allow create: if isValidId(ambulanceId) && isVerifiedUser() &&
         isValidAmbulance(incoming()) &&
-        incoming().updatedAt == request.time &&
-        isAdmin();
-      allow update: if isVerifiedUser() &&
-        isValidId(ambulanceId) &&
+        (!('ambulanceId' in incoming()) || incoming().ambulanceId == ambulanceId) &&
+        (!('updatedAt' in incoming()) || incoming().updatedAt == request.time) &&
+        (!('lastUpdated' in incoming()) || incoming().lastUpdated == request.time);
+      allow update: if isValidId(ambulanceId) && isVerifiedUser() &&
         isValidAmbulance(incoming()) &&
-        incoming().updatedAt == request.time &&
-        isAdmin() &&
+        (!('ambulanceId' in existing()) || !('ambulanceId' in incoming()) || incoming().ambulanceId == existing().ambulanceId) &&
+        (!('updatedAt' in incoming().diff(existing()).affectedKeys()) || incoming().updatedAt == request.time) &&
+        (!('lastUpdated' in incoming().diff(existing()).affectedKeys()) || incoming().lastUpdated == request.time) &&
         incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'activeEmergencyId', 'lat', 'lng', 'crewLead', 'updatedAt'
+          'status', 'assignedEmergencyId', 'activePatientId',
+          'hasUnreadDispatch', 'assignedMission', 'gps', 'lat', 'lng',
+          'driverName', 'unitNumber', 'unitId', 'updatedAt', 'lastUpdated'
         ]);
-      allow delete: if isVerifiedUser() && isValidId(ambulanceId) && isAdmin();
+      allow delete: if isValidId(ambulanceId) && isVerifiedUser() &&
+        (isAdmin() || existing().status in ['FREE', 'OFFLINE']);
     }
 
     match /hospitals/{hospitalId} {
-      allow get: if isVerifiedUser() && isValidId(hospitalId) && isAdmin();
-      allow list: if isBootstrappedAdmin();
-      allow create: if isVerifiedUser() &&
-        isValidId(hospitalId) &&
+      allow get: if isValidId(hospitalId) && isVerifiedUser();
+      allow list: if isVerifiedUser();
+      allow create: if isValidId(hospitalId) && isVerifiedUser() &&
+        isValidHospital(incoming()) &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(hospitalId) && isVerifiedUser() &&
         isValidHospital(incoming()) &&
         incoming().updatedAt == request.time &&
-        isAdmin();
-      allow update: if isVerifiedUser() &&
-        isValidId(hospitalId) &&
-        isValidHospital(incoming()) &&
-        incoming().updatedAt == request.time &&
-        isAdmin() &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'traumaBaysAvailable', 'icuBedsAvailable', 'bloodBankStatus', 'updatedAt'
         ]);
-      allow delete: if isVerifiedUser() && isValidId(hospitalId) && isAdmin();
+      allow delete: if isValidId(hospitalId) && isAdmin();
     }
 
     match /dispatchLogs/{logId} {
-      allow get: if isVerifiedUser() && isValidId(logId) && isAdmin();
-      allow list: if isBootstrappedAdmin();
-      allow create: if isVerifiedUser() &&
-        isValidId(logId) &&
+      allow get: if isValidId(logId) && isVerifiedUser();
+      allow list: if isVerifiedUser();
+      allow create: if isValidId(logId) && isVerifiedUser() &&
         isValidDispatchLog(incoming()) &&
         incoming().createdAt == request.time &&
-        isAdmin() &&
         exists(/databases/$(database)/documents/emergencies/$(incoming().emergencyId));
       allow update, delete: if false;
     }
