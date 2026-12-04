@@ -3,23 +3,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
-import {
-  Check,
-  Copy,
-  ExternalLink,
-  Navigation,
-  Plus,
-} from 'lucide-react';
+import { Check, Copy, ExternalLink, Navigation } from 'lucide-react';
 import type { AmbulanceDoc, EmergencyIncident } from '@/lib/types';
-import { calculateHaversineKm } from '@/lib/fleetUtils';
+import {
+  calculateHaversineKm,
+  spreadOverlappingCoords,
+} from '@/lib/fleetUtils';
 
 interface FleetMapProps {
   incident: EmergencyIncident;
   ambulances: AmbulanceDoc[];
   selectedAmbulanceId: string;
   onSelectAmbulance: (ambulanceId: string) => void;
-  onSeedDemoFleet?: () => void;
-  seedingFleet?: boolean;
 }
 
 function escapeHtml(text: string): string {
@@ -36,8 +31,6 @@ export function FleetMap({
   ambulances,
   selectedAmbulanceId,
   onSelectAmbulance,
-  onSeedDemoFleet,
-  seedingFleet = false,
 }: FleetMapProps) {
   const [copied, setCopied] = useState(false);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
@@ -147,9 +140,19 @@ export function FleetMap({
       polyline.addTo(group);
     }
 
-    // 2. Render every live 1990 ambulance pin
+    // 2. Spread overlapping ambulance GPS coordinates slightly so every pin is clickable
+    const spreadCoords = spreadOverlappingCoords(
+      ambulances.map((u) => ({
+        id: u.ambulanceId,
+        lat: u.gps.lat,
+        lng: u.gps.lng,
+      }))
+    );
+
+    // 3. Render every live 1990 ambulance pin
     for (const unit of ambulances) {
-      const { lat, lng } = unit.gps;
+      const displayCoord = spreadCoords.get(unit.ambulanceId) ?? unit.gps;
+      const { lat, lng } = displayCoord;
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
 
       boundsPoints.push([lat, lng]);
@@ -166,15 +169,17 @@ export function FleetMap({
           <div class="relative flex items-center justify-center w-9 h-9">
             ${
               isSelected
-                ? '<span class="absolute inset-0 rounded-full bg-[#0071E3]/25 ring-2 ring-[#0071E3]"></span>'
+                ? '<span class="absolute inset-0 rounded-full bg-[#0071E3]/30 ring-2 ring-[#0071E3]"></span>'
                 : ''
             }
-            <span class="relative flex items-center justify-center w-6 h-6 rounded-full bg-emerald-500 text-white text-[9px] font-bold border-2 border-white shadow-md">
+            <span class="relative flex items-center justify-center w-6 h-6 rounded-full ${
+              isSelected ? 'bg-[#0071E3]' : 'bg-emerald-500'
+            } text-white text-[9px] font-bold border-2 border-white shadow-md">
               90
             </span>
           </div>
         `;
-        tooltipText = `${safeUnit} · FREE`;
+        tooltipText = isSelected ? `${safeUnit} · SELECTED` : `${safeUnit} · FREE`;
       } else if (unit.status === 'ON_TRIP' || unit.status === 'IN_TRIP') {
         markerHtml = `
           <div class="relative flex items-center justify-center w-9 h-9">
@@ -210,6 +215,7 @@ export function FleetMap({
       const marker = L.marker([lat, lng], {
         icon,
         keyboard: unit.status === 'FREE',
+        zIndexOffset: isSelected ? 450 : isAssignedHere ? 350 : 200,
         title: `${unit.unitNumber} (${unit.status})`,
       });
 
@@ -305,17 +311,6 @@ export function FleetMap({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-          {onSeedDemoFleet && (
-            <button
-              type="button"
-              disabled={seedingFleet}
-              onClick={onSeedDemoFleet}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-emerald-700 bg-emerald-500/10 hover:bg-emerald-500/15 disabled:opacity-50 border border-emerald-400/40 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Plus className="h-3 w-3" />
-              {seedingFleet ? 'Seeding…' : 'Seed Demo Fleet'}
-            </button>
-          )}
           <button
             type="button"
             onClick={handleCopy}

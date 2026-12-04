@@ -17,13 +17,13 @@ import {
   Loader2,
   MapPin,
   Navigation,
-  Plus,
+  Trash2,
   Truck,
   User,
   X,
 } from 'lucide-react';
 import { collection, onSnapshot } from 'firebase/firestore';
-import { db, dispatchDb } from '@/lib/firebase';
+import { dispatchDb } from '@/lib/firebase';
 import {
   dispatchPatientToModule4,
   type DispatchOutcome,
@@ -32,16 +32,20 @@ import type { AmbulanceDoc, EmergencyIncident } from '@/lib/types';
 import {
   calculateHaversineKm,
   estimateFallbackEta,
+  filterLiveAmbulances,
   formatAllocatedHospitalEta,
   isAmbulanceBusy,
-  mergeAmbulanceSources,
   normalizeAmbulanceDoc,
   rankFreeAmbulancesByDistance,
+  resolveSelectedAmbulanceId,
+  spreadOverlappingCoords,
 } from '@/lib/fleetUtils';
 
 interface DispatchAllocationModalProps {
   incident: EmergencyIncident;
   fallbackAmbulances: AmbulanceDoc[];
+  initialSelectedAmbulanceId?: string;
+  hiddenAmbulanceIds?: string[];
   googleMapsApiKey?: string;
   onClose: () => void;
   onDispatchCompleted: (
@@ -50,8 +54,7 @@ interface DispatchAllocationModalProps {
     formattedEta: string,
     outcome: DispatchOutcome
   ) => void;
-  onSeedDemoFleet?: () => void;
-  seedingFleet?: boolean;
+  onRemoveAmbulance?: (ambulanceId: string) => void;
 }
 
 interface BoundsFitterProps {
@@ -101,17 +104,25 @@ function MapLoadingMonitor() {
 export function DispatchAllocationModal({
   incident,
   fallbackAmbulances,
+  initialSelectedAmbulanceId = '',
+  hiddenAmbulanceIds = [],
   googleMapsApiKey = '',
   onClose,
   onDispatchCompleted,
-  onSeedDemoFleet,
-  seedingFleet = false,
+  onRemoveAmbulance,
 }: DispatchAllocationModalProps) {
-  const [m4Ambulances, setM4Ambulances] = useState<AmbulanceDoc[]>([]);
-  const [erAmbulances, setErAmbulances] = useState<AmbulanceDoc[]>([]);
-  const [selectedAmbulanceId, setSelectedAmbulanceId] = useState<string>('');
+  const [rawM4Ambulances, setRawM4Ambulances] = useState<AmbulanceDoc[]>([]);
+  const [m4Loaded, setM4Loaded] = useState(false);
+  const [selectedAmbulanceId, setSelectedAmbulanceId] = useState<string>(
+    initialSelectedAmbulanceId
+  );
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const hiddenIdSet = useMemo(
+    () => new Set(hiddenAmbulanceIds),
+    [hiddenAmbulanceIds]
+  );
 
   const initialApiKey =
     googleMapsApiKey || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || '';
@@ -158,7 +169,7 @@ export function DispatchAllocationModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose, submitting]);
 
-  // Live Firestore onSnapshot subscriptions to Module 4 & Module 2 ER ambulances
+  // Live Firestore onSnapshot subscription to Module 4 live 1990 ambulances
   useEffect(() => {
     const unsubM4 = onSnapshot(
       collection(dispatchDb, 'ambulances'),
@@ -170,36 +181,24 @@ export function DispatchAllocationModal({
             'module4'
           )
         );
-        setM4Ambulances(docs);
+        setRawM4Ambulances(docs);
+        setM4Loaded(true);
       },
       () => {
-        setM4Ambulances([]);
-      }
-    );
-    const unsubEr = onSnapshot(
-      collection(db, 'ambulances'),
-      (snap) => {
-        const docs = snap.docs.map((d) =>
-          normalizeAmbulanceDoc(d.id, d.data() as Record<string, unknown>, 'er')
-        );
-        setErAmbulances(docs);
-      },
-      () => {
-        setErAmbulances([]);
+        setRawM4Ambulances([]);
+        setM4Loaded(true);
       }
     );
     return () => {
       unsubM4();
-      unsubEr();
     };
   }, []);
 
-  // Merge live Firestore ambulances from both DBs, falling back to console props
+  // Use live Module 4 ambulances, falling back to filtered console props while loading
   const allAmbulances = useMemo(() => {
-    const merged = mergeAmbulanceSources(m4Ambulances, erAmbulances);
-    if (merged.length > 0) return merged;
-    return fallbackAmbulances;
-  }, [m4Ambulances, erAmbulances, fallbackAmbulances]);
+    const source = m4Loaded ? rawM4Ambulances : fallbackAmbulances;
+    return filterLiveAmbulances(source, hiddenIdSet);
+  }, [m4Loaded, rawM4Ambulances, fallbackAmbulances, hiddenIdSet]);
 
   // Strictly detect FREE (available) vs BUSY (IN_TRIP/ON_TRIP), excluding OFFLINE
   const rankedFree = useMemo(
@@ -225,18 +224,11 @@ export function DispatchAllocationModal({
     [incident.lat, incident.lng, allAmbulances]
   );
 
-  const nearestFreeId = rankedFree[0]?.ambulance.ambulanceId ?? '';
-
   // Resolve effective selected ambulance: user's pick if still FREE, otherwise #1 nearest FREE
-  const effectiveSelectedId = useMemo(() => {
-    if (
-      selectedAmbulanceId &&
-      rankedFree.some((r) => r.ambulance.ambulanceId === selectedAmbulanceId)
-    ) {
-      return selectedAmbulanceId;
-    }
-    return nearestFreeId;
-  }, [selectedAmbulanceId, rankedFree, nearestFreeId]);
+  const effectiveSelectedId = useMemo(
+    () => resolveSelectedAmbulanceId(selectedAmbulanceId, rankedFree),
+    [selectedAmbulanceId, rankedFree]
+  );
 
   const selectedEntry = useMemo(
     () =>
@@ -244,6 +236,22 @@ export function DispatchAllocationModal({
       null,
     [rankedFree, effectiveSelectedId]
   );
+
+  const markerPositions = useMemo(() => {
+    const allOnline = [
+      ...rankedFree.map((r) => ({
+        id: r.ambulance.ambulanceId,
+        lat: r.ambulance.gps.lat,
+        lng: r.ambulance.gps.lng,
+      })),
+      ...busyOnline.map((b) => ({
+        id: b.ambulance.ambulanceId,
+        lat: b.ambulance.gps.lat,
+        lng: b.ambulance.gps.lng,
+      })),
+    ];
+    return spreadOverlappingCoords(allOnline);
+  }, [rankedFree, busyOnline]);
 
   const boundsPoints = useMemo(() => {
     const pts: Array<{ lat: number; lng: number }> = [];
@@ -346,17 +354,6 @@ export function DispatchAllocationModal({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {onSeedDemoFleet && rankedFree.length === 0 && (
-              <button
-                type="button"
-                disabled={seedingFleet}
-                onClick={onSeedDemoFleet}
-                className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-400/45 rounded-full transition-colors cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                {seedingFleet ? 'Seeding…' : 'Seed Demo Fleet'}
-              </button>
-            )}
             <button
               type="button"
               disabled={submitting}
@@ -403,7 +400,9 @@ export function DispatchAllocationModal({
                     <Polyline
                       path={[
                         patientPos,
-                        {
+                        markerPositions.get(
+                          selectedEntry.ambulance.ambulanceId
+                        ) ?? {
                           lat: selectedEntry.ambulance.gps.lat,
                           lng: selectedEntry.ambulance.gps.lng,
                         },
@@ -437,12 +436,15 @@ export function DispatchAllocationModal({
                     const isNearest = idx === 0;
                     const isSelected =
                       entry.ambulance.ambulanceId === effectiveSelectedId;
+                    const displayPos =
+                      markerPositions.get(entry.ambulance.ambulanceId) ??
+                      entry.ambulance.gps;
 
                     return (
                       <AdvancedMarker
                         key={entry.ambulance.ambulanceId}
-                        position={entry.ambulance.gps}
-                        zIndex={isSelected ? 400 : isNearest ? 350 : 200}
+                        position={displayPos}
+                        zIndex={isSelected ? 450 : isNearest ? 300 : 200}
                         title={`${entry.ambulance.unitNumber} (${entry.distanceKm.toFixed(1)} km)`}
                         onClick={() =>
                           setSelectedAmbulanceId(entry.ambulance.ambulanceId)
@@ -450,26 +452,34 @@ export function DispatchAllocationModal({
                       >
                         <button
                           type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedAmbulanceId(entry.ambulance.ambulanceId);
+                          }}
                           aria-label={`Select ${entry.ambulance.unitNumber}, ${entry.distanceKm.toFixed(1)} km away${isNearest ? ', nearest available' : ''}`}
                           className={`group relative flex flex-col items-center cursor-pointer transition-transform duration-200 focus:outline-none ${
                             isSelected ? 'scale-110' : 'hover:scale-105'
                           }`}
                         >
-                          {isNearest && (
+                          {isSelected ? (
                             <span className="px-2 py-0.5 mb-1 rounded-full bg-[#2563EB] text-white text-[9px] font-extrabold tracking-wider shadow-md border border-white whitespace-nowrap">
+                              {isNearest ? 'SELECTED · NEAREST' : 'SELECTED'}
+                            </span>
+                          ) : isNearest ? (
+                            <span className="px-2 py-0.5 mb-1 rounded-full bg-emerald-700 text-white text-[9px] font-extrabold tracking-wider shadow-md border border-white whitespace-nowrap">
                               NEAREST
                             </span>
-                          )}
+                          ) : null}
                           <div
                             className={`relative flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-bold text-white shadow-lg border-2 border-white whitespace-nowrap transition-all ${
-                              isNearest ? 'bg-[#2563EB]' : 'bg-[#10B981]'
+                              isSelected ? 'bg-[#2563EB]' : 'bg-[#10B981]'
                             } ${
                               isSelected
                                 ? 'ring-4 ring-[#2563EB]/40'
                                 : ''
                             }`}
                           >
-                            {isNearest && (
+                            {isSelected && (
                               <span className="absolute -inset-1.5 rounded-full bg-[#2563EB]/30 animate-ping pointer-events-none" />
                             )}
                             <Truck className="h-3.5 w-3.5 relative z-10 shrink-0" />
@@ -489,7 +499,10 @@ export function DispatchAllocationModal({
                   {busyOnline.map((entry) => (
                     <AdvancedMarker
                       key={entry.ambulance.ambulanceId}
-                      position={entry.ambulance.gps}
+                      position={
+                        markerPositions.get(entry.ambulance.ambulanceId) ??
+                        entry.ambulance.gps
+                      }
                       zIndex={100}
                       title={`${entry.ambulance.unitNumber} — In Trip (Busy)`}
                     >
@@ -522,11 +535,11 @@ export function DispatchAllocationModal({
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-full bg-[#2563EB]" />
-                Nearest Free
+                Selected
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="h-2.5 w-2.5 rounded-full bg-[#10B981]" />
-                Other Free
+                Free
               </span>
               {busyOnline.length > 0 && (
                 <span className="inline-flex items-center gap-1.5 text-[#6E6E73]">
@@ -553,22 +566,14 @@ export function DispatchAllocationModal({
 
             <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-2">
               {rankedFree.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-black/15 p-5 text-center flex flex-col items-center gap-2.5">
+                <div className="rounded-2xl border border-dashed border-black/15 p-5 text-center flex flex-col items-center gap-1.5">
                   <Truck className="h-6 w-6 text-[#6E6E73]/60" />
                   <p className="text-xs font-semibold text-[#1D1D1F]">
                     No FREE ambulances online
                   </p>
-                  {onSeedDemoFleet && (
-                    <button
-                      type="button"
-                      disabled={seedingFleet}
-                      onClick={onSeedDemoFleet}
-                      className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-[#2563EB] hover:bg-blue-700 disabled:opacity-50 rounded-full transition-colors cursor-pointer"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      {seedingFleet ? 'Seeding…' : 'Seed Demo Fleet'}
-                    </button>
-                  )}
+                  <p className="text-[11px] text-[#6E6E73]">
+                    Waiting for a live 1990 Driver App unit to go FREE.
+                  </p>
                 </div>
               ) : (
                 rankedFree.map((entry, idx) => {
@@ -576,61 +581,79 @@ export function DispatchAllocationModal({
                   const isSelected =
                     entry.ambulance.ambulanceId === effectiveSelectedId;
                   return (
-                    <button
+                    <div
                       key={entry.ambulance.ambulanceId}
-                      type="button"
-                      onClick={() =>
-                        setSelectedAmbulanceId(entry.ambulance.ambulanceId)
-                      }
-                      className={`w-full text-left rounded-2xl p-3 border transition-all cursor-pointer ${
+                      className={`flex items-stretch gap-1 rounded-2xl border transition-all ${
                         isSelected
                           ? 'bg-blue-50/90 border-[#2563EB] ring-2 ring-[#2563EB]/25 shadow-sm'
                           : 'bg-white hover:bg-slate-50 border-black/[0.07]'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className={`h-2.5 w-2.5 rounded-full shrink-0 ${
-                              isNearest ? 'bg-[#2563EB]' : 'bg-[#10B981]'
-                            }`}
-                          />
-                          <span className="text-sm font-bold font-mono text-[#1D1D1F] truncate">
-                            {entry.ambulance.unitNumber}
-                          </span>
-                          {entry.ambulance.sourceDb === 'module4' ? (
+                      <button
+                        type="button"
+                        aria-pressed={isSelected}
+                        onClick={() =>
+                          setSelectedAmbulanceId(entry.ambulance.ambulanceId)
+                        }
+                        className="flex-1 min-w-0 text-left p-3 cursor-pointer focus:outline-none"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span
+                              className={`h-2.5 w-2.5 rounded-full shrink-0 ${
+                                isSelected ? 'bg-[#2563EB]' : 'bg-[#10B981]'
+                              }`}
+                            />
+                            <span className="text-sm font-bold font-mono text-[#1D1D1F] truncate">
+                              {entry.ambulance.unitNumber}
+                            </span>
                             <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wide text-emerald-800 bg-emerald-500/15 border border-emerald-400/40 rounded-full shrink-0">
                               Live App
                             </span>
+                          </div>
+                          {isSelected ? (
+                            <span className="px-2 py-0.5 text-[10px] font-bold text-white bg-[#2563EB] rounded-full shrink-0">
+                              SELECTED
+                            </span>
+                          ) : isNearest ? (
+                            <span className="px-2 py-0.5 text-[10px] font-semibold text-emerald-700 bg-emerald-500/15 rounded-full shrink-0">
+                              NEAREST
+                            </span>
                           ) : (
-                            <span className="px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-[#6E6E73] bg-black/5 rounded-full shrink-0">
-                              Demo
+                            <span className="px-2 py-0.5 text-[10px] font-semibold text-emerald-700 bg-emerald-500/10 rounded-full shrink-0">
+                              FREE
                             </span>
                           )}
                         </div>
-                        {isNearest ? (
-                          <span className="px-2 py-0.5 text-[10px] font-bold text-white bg-[#2563EB] rounded-full shrink-0">
-                            NEAREST
-                          </span>
-                        ) : (
-                          <span className="px-2 py-0.5 text-[10px] font-semibold text-emerald-700 bg-emerald-500/10 rounded-full shrink-0">
-                            FREE
-                          </span>
-                        )}
-                      </div>
 
-                      <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-[#6E6E73]">
-                        <span className="inline-flex items-center gap-1 truncate">
-                          <User className="h-3 w-3 shrink-0" />
-                          <span className="truncate">
-                            {entry.ambulance.driverName}
+                        <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-[#6E6E73]">
+                          <span className="inline-flex items-center gap-1 truncate">
+                            <User className="h-3 w-3 shrink-0" />
+                            <span className="truncate">
+                              {entry.ambulance.driverName}
+                            </span>
                           </span>
-                        </span>
-                        <span className="font-mono font-semibold text-[#1D1D1F] tabular-nums shrink-0">
-                          {entry.distanceKm.toFixed(1)} km · {entry.estimatedEta}
-                        </span>
-                      </div>
-                    </button>
+                          <span className="font-mono font-semibold text-[#1D1D1F] tabular-nums shrink-0">
+                            {entry.distanceKm.toFixed(1)} km ·{' '}
+                            {entry.estimatedEta}
+                          </span>
+                        </div>
+                      </button>
+
+                      {onRemoveAmbulance && (
+                        <button
+                          type="button"
+                          aria-label={`Remove ${entry.ambulance.unitNumber}`}
+                          title={`Remove ${entry.ambulance.unitNumber}`}
+                          onClick={() =>
+                            onRemoveAmbulance(entry.ambulance.ambulanceId)
+                          }
+                          className="px-2 inline-flex items-center justify-center text-[#6E6E73]/70 hover:text-red-600 hover:bg-red-500/10 rounded-r-2xl border-l border-black/[0.05] transition-colors cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   );
                 })
               )}
@@ -732,7 +755,11 @@ export function DispatchAllocationModal({
               className="h-10 px-6 inline-flex items-center justify-center gap-2 text-sm font-semibold text-white bg-[#2563EB] hover:bg-blue-700 disabled:opacity-50 rounded-full shadow-lg shadow-blue-600/25 transition-all whitespace-nowrap cursor-pointer"
             >
               <CheckCircle2 className="h-4 w-4" />
-              {submitting ? 'Dispatching…' : 'Confirm & Complete Dispatch'}
+              {submitting
+                ? 'Dispatching…'
+                : selectedEntry
+                  ? `Confirm & Dispatch ${selectedEntry.ambulance.unitNumber}`
+                  : 'Confirm & Complete Dispatch'}
             </button>
           </div>
         </footer>

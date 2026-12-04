@@ -1,18 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  DEMO_FLEET_AMBULANCES,
   buildModule4DispatchPayloads,
   calculateHaversineKm,
   estimateFallbackEta,
+  filterLiveAmbulances,
   findNearestFreeAmbulance,
   formatAllocatedHospitalEta,
   getDriverProgressStepIndex,
-  mergeAmbulanceSources,
+  isFakeSeededAmbulance,
   mergeIncidentsWithModule4Patients,
   normalizeAmbulanceDoc,
   normalizeModule4PatientDoc,
   rankFreeAmbulancesByDistance,
+  resolveSelectedAmbulanceId,
+  spreadOverlappingCoords,
 } from './fleetUtils';
 import type { AmbulanceDoc, EmergencyIncident } from './types';
 
@@ -273,63 +275,218 @@ test('mergeIncidentsWithModule4Patients syncs live driver progress and surfaces 
   assert.equal(getDriverProgressStepIndex(null), -1);
 });
 
-test('mergeAmbulanceSources combines live Module 4 and ER fleet units with live precedence', () => {
-  const m4Unit = normalizeAmbulanceDoc(
+test('isFakeSeededAmbulance and filterLiveAmbulances exclude fake seeded units while keeping real live drivers', () => {
+  const fakeSeededA1 = normalizeAmbulanceDoc(
     '1990-A1',
     {
       unitId: '1990-A1',
-      driverName: 'Live Driver A1',
-      status: 'IN_TRIP',
-      lat: 6.95,
-      lng: 79.87,
+      driverName: 'Kamal Perera',
+      status: 'FREE',
+      lat: 6.9271,
+      lng: 79.8612,
     },
     'module4'
   );
-  const erUnitOverlap = normalizeAmbulanceDoc(
-    '1990-A1',
+  const fakeSeededB4 = normalizeAmbulanceDoc(
+    '1990-B4',
     {
-      ambulanceId: '1990-A1',
-      unitNumber: '1990-A1',
-      driverName: 'Seeded Driver A1',
+      unitId: '1990-B4',
+      driverName: 'Nimal Silva',
+      status: 'FREE',
+      lat: 7.0744,
+      lng: 79.8919,
+    },
+    'module4'
+  );
+  const fakeSeededC2 = normalizeAmbulanceDoc(
+    '1990-C2',
+    {
+      unitId: '1990-C2',
+      driverName: 'Ruwan Bandara',
+      status: 'FREE',
+      lat: 7.0873,
+      lng: 80.0144,
+    },
+    'module4'
+  );
+  const localErDemo = normalizeAmbulanceDoc(
+    '1990-Z9',
+    {
+      ambulanceId: '1990-Z9',
+      unitNumber: '1990-Z9',
+      driverName: 'Local Demo',
       status: 'FREE',
       gps: { lat: 6.92, lng: 79.86 },
     },
     'er'
   );
-  const erUnitOnly = normalizeAmbulanceDoc(
+  const realDriverSameCallsign = normalizeAmbulanceDoc(
+    '1990-A1',
+    {
+      unitId: '1990-A1',
+      userId: 'uid_real_driver_1',
+      driverName: 'Saman Kumara',
+      status: 'FREE',
+      lat: 6.95,
+      lng: 79.87,
+    },
+    'module4'
+  );
+  const realDriverLive = normalizeAmbulanceDoc(
+    '1990-D7',
+    {
+      unitId: '1990-D7',
+      userId: 'uid_real_driver_2',
+      driverName: 'Chathura Fernando',
+      status: 'IN_TRIP',
+      lat: 6.91,
+      lng: 79.85,
+    },
+    'module4'
+  );
+
+  assert.equal(isFakeSeededAmbulance(fakeSeededA1), true);
+  assert.equal(isFakeSeededAmbulance(fakeSeededB4), true);
+  assert.equal(isFakeSeededAmbulance(fakeSeededC2), true);
+  assert.equal(isFakeSeededAmbulance(localErDemo), true);
+  assert.equal(isFakeSeededAmbulance(realDriverSameCallsign), false);
+  assert.equal(isFakeSeededAmbulance(realDriverLive), false);
+
+  // When only fake seeded units exist, zero FREE ambulances remain
+  const onlyFake = filterLiveAmbulances([
+    fakeSeededA1,
+    fakeSeededB4,
+    fakeSeededC2,
+    localErDemo,
+  ]);
+  assert.equal(onlyFake.length, 0);
+  assert.equal(rankFreeAmbulancesByDistance(6.9271, 79.8612, onlyFake).length, 0);
+
+  // Real live drivers are preserved and sorted
+  const mixed = filterLiveAmbulances([
+    fakeSeededB4,
+    realDriverLive,
+    localErDemo,
+    realDriverSameCallsign,
+    fakeSeededC2,
+  ]);
+  assert.deepEqual(
+    mixed.map((u) => u.ambulanceId),
+    ['1990-A1', '1990-D7']
+  );
+  assert.equal(mixed[0].driverName, 'Saman Kumara');
+  assert.equal(mixed[0].sourceDb, 'module4');
+
+  // Legacy amb_1990_* docId, demo/seed/fake IDs, fake driver names, and exact seeded coords are caught
+  const legacyAmbId = normalizeAmbulanceDoc(
+    'amb_1990_b4',
+    {
+      unitNumber: '1990-B4',
+      driverName: 'Unknown Driver',
+      status: 'FREE',
+      lat: 6.91,
+      lng: 79.88,
+    },
+    'module4'
+  );
+  const demoPrefixId = normalizeAmbulanceDoc(
+    'demo_unit_1',
+    {
+      driverName: 'Real Looking Name',
+      status: 'FREE',
+      lat: 6.99,
+      lng: 79.91,
+    },
+    'module4'
+  );
+  const fakeDriverName = normalizeAmbulanceDoc(
+    '1990-X1',
+    {
+      driverName: 'Seeded Crew Alpha',
+      status: 'FREE',
+      lat: 6.98,
+      lng: 79.92,
+    },
+    'module4'
+  );
+  const parkedAtHardcodedSeedCoord = normalizeAmbulanceDoc(
     '1990-B4',
     {
-      ambulanceId: '1990-B4',
-      unitNumber: '1990-B4',
-      driverName: 'ER Driver B4',
+      unitId: '1990-B4',
+      driverName: '1990 Driver',
       status: 'FREE',
-      gps: { lat: 7.07, lng: 79.89 },
+      lat: 7.0744,
+      lng: 79.8919,
     },
-    'er'
+    'module4'
   );
 
-  const merged = mergeAmbulanceSources([m4Unit], [erUnitOverlap, erUnitOnly]);
-  assert.equal(merged.length, 2);
-  const a1 = merged.find((u) => u.ambulanceId === '1990-A1')!;
-  const b4 = merged.find((u) => u.ambulanceId === '1990-B4')!;
-  assert.equal(a1.driverName, 'Live Driver A1');
-  assert.equal(a1.sourceDb, 'module4');
-  assert.equal(a1.status, 'IN_TRIP');
-  assert.equal(b4.driverName, 'ER Driver B4');
-  assert.equal(b4.sourceDb, 'er');
+  assert.equal(isFakeSeededAmbulance(legacyAmbId), true);
+  assert.equal(isFakeSeededAmbulance(demoPrefixId), true);
+  assert.equal(isFakeSeededAmbulance(fakeDriverName), true);
+  assert.equal(isFakeSeededAmbulance(parkedAtHardcodedSeedCoord), true);
+
+  // Operator-hidden unit IDs are excluded by filterLiveAmbulances
+  const withHidden = filterLiveAmbulances(
+    [realDriverSameCallsign, realDriverLive],
+    new Set(['1990-A1'])
+  );
+  assert.deepEqual(
+    withHidden.map((u) => u.ambulanceId),
+    ['1990-D7']
+  );
 });
 
-test('DEMO_FLEET_AMBULANCES uses Module 4 unitId doc IDs around Colombo, Ja-Ela, and Gampaha', () => {
-  assert.equal(DEMO_FLEET_AMBULANCES.length, 3);
-  assert.deepEqual(
-    DEMO_FLEET_AMBULANCES.map((u) => u.ambulanceId),
-    ['1990-A1', '1990-B4', '1990-C2']
-  );
-  for (const unit of DEMO_FLEET_AMBULANCES) {
-    assert.equal(unit.status, 'FREE');
-    assert.equal(unit.unitId, unit.ambulanceId);
-    assert.equal(unit.assignedEmergencyId, null);
-    assert.ok(unit.gps.lat >= 6.8 && unit.gps.lat <= 7.2);
-    assert.ok(unit.gps.lng >= 79.8 && unit.gps.lng <= 80.1);
-  }
+test('resolveSelectedAmbulanceId preserves explicit FREE selection and falls back cleanly', () => {
+  const fleet: AmbulanceDoc[] = [
+    {
+      ambulanceId: '1990-NEAR',
+      unitId: '1990-NEAR',
+      unitNumber: '1990-NEAR',
+      userId: 'uid_near',
+      driverName: 'Saman Kumara',
+      status: 'FREE',
+      gps: { lat: 6.93, lng: 79.86 },
+      assignedEmergencyId: null,
+    },
+    {
+      ambulanceId: '1990-SECOND',
+      unitId: '1990-SECOND',
+      unitNumber: '1990-SECOND',
+      userId: 'uid_second',
+      driverName: 'Chathura Fernando',
+      status: 'FREE',
+      gps: { lat: 7.02, lng: 79.91 },
+      assignedEmergencyId: null,
+    },
+  ];
+  const ranked = rankFreeAmbulancesByDistance(6.9271, 79.8612, fleet);
+
+  // Keeps explicit pick even when it is NOT the nearest unit
+  assert.equal(resolveSelectedAmbulanceId('1990-SECOND', ranked), '1990-SECOND');
+  // Falls back to nearest FREE unit when explicit ID is blank or no longer FREE
+  assert.equal(resolveSelectedAmbulanceId('', ranked), '1990-NEAR');
+  assert.equal(resolveSelectedAmbulanceId('1990-OFFLINE', ranked), '1990-NEAR');
+  // Returns empty string when no FREE units exist
+  assert.equal(resolveSelectedAmbulanceId('1990-SECOND', []), '');
+});
+
+test('spreadOverlappingCoords fans out identical coordinates while preserving distinct ones', () => {
+  const spread = spreadOverlappingCoords([
+    { id: 'u1', lat: 6.9271, lng: 79.8612 },
+    { id: 'u2', lat: 6.9271, lng: 79.8612 },
+    { id: 'u3', lat: 7.05, lng: 79.95 },
+  ]);
+
+  const p1 = spread.get('u1')!;
+  const p2 = spread.get('u2')!;
+  const p3 = spread.get('u3')!;
+
+  assert.ok(p1 && p2 && p3);
+  // Distinct point stays unchanged
+  assert.deepEqual(p3, { lat: 7.05, lng: 79.95 });
+  // Overlapping points receive distinct, finite coordinates near the original spot
+  assert.ok(p1.lat !== p2.lat || p1.lng !== p2.lng);
+  assert.ok(Math.abs(p1.lat - 6.9271) < 0.001);
+  assert.ok(Math.abs(p2.lng - 79.8612) < 0.001);
 });

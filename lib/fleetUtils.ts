@@ -14,7 +14,7 @@ export interface RankedAmbulance {
 }
 
 export interface FleetSyncMessage {
-  type: 'ALLOCATED' | 'RESOLVED' | 'FLEET_SEEDED' | 'STATUS_UPDATED';
+  type: 'ALLOCATED' | 'RESOLVED' | 'STATUS_UPDATED';
   emergencyId?: string;
   ambulanceId?: string;
   unitNumber?: string;
@@ -32,49 +32,143 @@ export const DRIVER_PROGRESS_STEPS: ReadonlyArray<{
   { status: 'COMPLETED', label: 'Completed' },
 ];
 
-export const DEMO_FLEET_AMBULANCES: ReadonlyArray<
-  Omit<AmbulanceDoc, 'updatedAt' | 'updatedAtMs' | 'lastUpdated'>
-> = [
-  {
-    ambulanceId: '1990-A1',
-    unitId: '1990-A1',
-    unitNumber: '1990-A1',
-    userId: '',
-    driverName: 'Kamal Perera',
-    status: 'FREE',
-    gps: { lat: 6.9271, lng: 79.8612 }, // Colombo Central
-    assignedEmergencyId: null,
-    activePatientId: null,
-    hasUnreadDispatch: false,
-    assignedMission: null,
-  },
-  {
-    ambulanceId: '1990-B4',
-    unitId: '1990-B4',
-    unitNumber: '1990-B4',
-    userId: '',
-    driverName: 'Nimal Silva',
-    status: 'FREE',
-    gps: { lat: 7.0744, lng: 79.8919 }, // Ja-Ela
-    assignedEmergencyId: null,
-    activePatientId: null,
-    hasUnreadDispatch: false,
-    assignedMission: null,
-  },
-  {
-    ambulanceId: '1990-C2',
-    unitId: '1990-C2',
-    unitNumber: '1990-C2',
-    userId: '',
-    driverName: 'Ruwan Bandara',
-    status: 'FREE',
-    gps: { lat: 7.0873, lng: 80.0144 }, // Gampaha
-    assignedEmergencyId: null,
-    activePatientId: null,
-    hasUnreadDispatch: false,
-    assignedMission: null,
-  },
-];
+const FAKE_SEEDED_DRIVER_NAMES = new Set([
+  'kamal perera',
+  'nimal silva',
+  'ruwan bandara',
+]);
+
+const FAKE_SEEDED_COORDS: Readonly<
+  Record<string, { lat: number; lng: number }>
+> = {
+  '1990-A1': { lat: 6.9271, lng: 79.8612 },
+  '1990-B4': { lat: 7.0744, lng: 79.8919 },
+  '1990-C2': { lat: 7.0873, lng: 80.0144 },
+};
+
+const FAKE_SEEDED_ID_PATTERN =
+  /^(amb_1990_|demo[_-]|seed[_-]|fake[_-]|mock[_-])/i;
+const FAKE_SEEDED_NAME_PATTERN =
+  /\b(demo|fake|seed|seeded|mock|placeholder|test\s*driver)\b/i;
+
+/**
+ * Identifies legacy fake/demo seeded ambulance documents so they are never
+ * counted as FREE units or displayed alongside live 1990 Driver App crews.
+ */
+export function isFakeSeededAmbulance(unit: AmbulanceDoc): boolean {
+  if (unit.sourceDb === 'er') return true;
+
+  const ids = [unit.ambulanceId, unit.unitId ?? '', unit.unitNumber]
+    .map((v) => v.trim())
+    .filter(Boolean);
+
+  if (ids.some((id) => FAKE_SEEDED_ID_PATTERN.test(id))) {
+    return true;
+  }
+
+  const normalizedName = unit.driverName.trim().toLowerCase();
+  if (
+    FAKE_SEEDED_DRIVER_NAMES.has(normalizedName) ||
+    FAKE_SEEDED_NAME_PATTERN.test(normalizedName)
+  ) {
+    return true;
+  }
+
+  // Catch legacy 1990-A1/B4/C2 demo docs parked at the exact hardcoded seeded coordinates
+  for (const id of ids) {
+    const seededCoord = FAKE_SEEDED_COORDS[id.toUpperCase()];
+    if (
+      seededCoord &&
+      Math.abs(unit.gps.lat - seededCoord.lat) < 0.0001 &&
+      Math.abs(unit.gps.lng - seededCoord.lng) < 0.0001
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Returns only real live Module 4 ambulance units sorted by unitNumber,
+ * excluding any previously seeded fake/demo units or operator-removed unit IDs.
+ */
+export function filterLiveAmbulances(
+  units: AmbulanceDoc[],
+  hiddenIds?: ReadonlySet<string>
+): AmbulanceDoc[] {
+  const byId = new Map<string, AmbulanceDoc>();
+  for (const unit of units) {
+    if (isFakeSeededAmbulance(unit)) continue;
+    if (hiddenIds && hiddenIds.has(unit.ambulanceId)) continue;
+    byId.set(unit.ambulanceId, {
+      ...unit,
+      sourceDb: unit.sourceDb ?? 'module4',
+    });
+  }
+  return Array.from(byId.values()).sort((a, b) =>
+    a.unitNumber.localeCompare(b.unitNumber)
+  );
+}
+
+/**
+ * Resolves the effective selected ambulance ID: keeps the operator's explicit
+ * selection as long as that unit is still FREE, otherwise defaults to the nearest FREE unit.
+ */
+export function resolveSelectedAmbulanceId(
+  explicitId: string,
+  rankedFree: ReadonlyArray<{ ambulance: AmbulanceDoc }>
+): string {
+  if (
+    explicitId &&
+    rankedFree.some((entry) => entry.ambulance.ambulanceId === explicitId)
+  ) {
+    return explicitId;
+  }
+  return rankedFree[0]?.ambulance.ambulanceId ?? '';
+}
+
+/**
+ * Slightly fans out map marker display coordinates when multiple ambulances share
+ * virtually identical GPS positions so every marker remains individually clickable.
+ */
+export function spreadOverlappingCoords(
+  items: ReadonlyArray<{ id: string; lat: number; lng: number }>
+): Map<string, { lat: number; lng: number }> {
+  const result = new Map<string, { lat: number; lng: number }>();
+  const buckets = new Map<
+    string,
+    Array<{ id: string; lat: number; lng: number }>
+  >();
+
+  for (const item of items) {
+    if (!Number.isFinite(item.lat) || !Number.isFinite(item.lng)) continue;
+    const key = `${Math.round(item.lat * 5000)}:${Math.round(item.lng * 5000)}`;
+    const group = buckets.get(key);
+    if (group) {
+      group.push(item);
+    } else {
+      buckets.set(key, [item]);
+    }
+  }
+
+  const radiusDeg = 0.00045;
+  for (const group of buckets.values()) {
+    if (group.length === 1) {
+      result.set(group[0].id, { lat: group[0].lat, lng: group[0].lng });
+      continue;
+    }
+    group.forEach((item, index) => {
+      const angle = (2 * Math.PI * index) / group.length;
+      result.set(item.id, {
+        lat: item.lat + Math.sin(angle) * radiusDeg,
+        lng: item.lng + Math.cos(angle) * radiusDeg,
+      });
+    });
+  }
+
+  return result;
+}
 
 /**
  * Great-circle Haversine distance in kilometers rounded to 1 decimal place.
@@ -318,29 +412,6 @@ export function normalizeAmbulanceDoc(
     updatedAtMs: parseTimestampMs(timestampSource),
     ...(sourceDb ? { sourceDb } : {}),
   };
-}
-
-/**
- * Merges live Module 4 driver units (dispatchDb) with Module 2 ER fleet units (db),
- * deduplicating by ambulanceId and preferring the live Module 4 unit when both exist.
- */
-export function mergeAmbulanceSources(
-  module4Units: AmbulanceDoc[],
-  erUnits: AmbulanceDoc[]
-): AmbulanceDoc[] {
-  const byId = new Map<string, AmbulanceDoc>();
-  for (const unit of erUnits) {
-    byId.set(unit.ambulanceId, { ...unit, sourceDb: unit.sourceDb ?? 'er' });
-  }
-  for (const unit of module4Units) {
-    byId.set(unit.ambulanceId, {
-      ...unit,
-      sourceDb: unit.sourceDb ?? 'module4',
-    });
-  }
-  return Array.from(byId.values()).sort((a, b) =>
-    a.unitNumber.localeCompare(b.unitNumber)
-  );
 }
 
 export function normalizeDriverProgressStatus(

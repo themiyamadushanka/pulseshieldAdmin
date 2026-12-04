@@ -10,7 +10,6 @@ import {
   FileText,
   HeartPulse,
   Phone,
-  Plus,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -43,15 +42,16 @@ interface IncidentCommandPanelProps {
   erPrep: ErPrepChecklist;
   nowMs: number;
   busyAction: boolean;
-  seedingFleet: boolean;
   onAllocateToDriver: (
     incidentId: string,
     ambulance: AmbulanceDoc,
     estimatedEta: string
   ) => void;
-  onOpenDispatchModal: (incident: EmergencyIncident) => void;
+  onOpenDispatchModal: (
+    incident: EmergencyIncident,
+    initialAmbulanceId?: string
+  ) => void;
   onManualDispatch: (incidentId: string, hospitalEta: string) => void;
-  onSeedDemoFleet: () => void;
   onUpdateEta: (incidentId: string, hospitalEta: string) => void;
   onResolve: (incidentId: string) => void;
   onReopen: (incidentId: string) => void;
@@ -71,11 +71,9 @@ export function IncidentCommandPanel({
   erPrep,
   nowMs,
   busyAction,
-  seedingFleet,
   onAllocateToDriver,
   onOpenDispatchModal,
   onManualDispatch,
-  onSeedDemoFleet,
   onUpdateEta,
   onResolve,
   onReopen,
@@ -362,7 +360,12 @@ export function IncidentCommandPanel({
                     <button
                       type="button"
                       disabled={busyAction}
-                      onClick={() => onOpenDispatchModal(incident)}
+                      onClick={() =>
+                        onOpenDispatchModal(
+                          incident,
+                          selectedRanked.ambulance.ambulanceId
+                        )
+                      }
                       className="h-10 px-5 inline-flex items-center justify-center gap-2 text-sm font-semibold bg-[#2563EB] hover:bg-blue-700 disabled:opacity-50 text-white rounded-full shadow-lg shadow-blue-600/25 transition-all whitespace-nowrap shrink-0 cursor-pointer"
                     >
                       <Truck className="h-4 w-4" />
@@ -421,18 +424,9 @@ export function IncidentCommandPanel({
                 )}
               </>
             ) : (
-              /* Fallback when no FREE units exist yet: quick Seed Demo Fleet or Manual ETA Dispatch */
+              /* Fallback when no live FREE units are online: Manual ETA Dispatch */
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={seedingFleet}
-                    onClick={onSeedDemoFleet}
-                    className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-400/45 rounded-full transition-colors cursor-pointer"
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    {seedingFleet ? 'Seeding…' : 'Seed Demo Fleet'}
-                  </button>
                   {ETA_PRESETS.map((preset) => (
                     <button
                       key={preset}
@@ -681,8 +675,6 @@ export function IncidentCommandPanel({
             ambulances={ambulances}
             selectedAmbulanceId={selectedAmbulanceId}
             onSelectAmbulance={handleSelectAmbulance}
-            onSeedDemoFleet={onSeedDemoFleet}
-            seedingFleet={seedingFleet}
           />
         </div>
       </div>

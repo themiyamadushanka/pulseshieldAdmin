@@ -1,15 +1,16 @@
 'use client';
 
 import React from 'react';
-import { MapPin, Plus, Truck, User } from 'lucide-react';
+import { MapPin, RotateCcw, Trash2, Truck, User } from 'lucide-react';
 import type { AmbulanceDoc, AmbulanceStatus } from '@/lib/types';
 
 interface FleetViewProps {
   ambulances: AmbulanceDoc[];
   currentUserUid?: string;
-  seedingFleet?: boolean;
-  onSeedDemoFleet: () => void;
+  hiddenCount?: number;
   onUpdateStatus: (ambulanceId: string, status: AmbulanceStatus) => void;
+  onRemoveAmbulance?: (ambulanceId: string) => void;
+  onRestoreHidden?: () => void;
 }
 
 const STATUS_OPTIONS: { value: AmbulanceStatus; label: string }[] = [
@@ -31,9 +32,10 @@ function getStatusBadge(status: AmbulanceStatus) {
 export function FleetView({
   ambulances,
   currentUserUid = '',
-  seedingFleet = false,
-  onSeedDemoFleet,
+  hiddenCount = 0,
   onUpdateStatus,
+  onRemoveAmbulance,
+  onRestoreHidden,
 }: FleetViewProps) {
   const freeCount = ambulances.filter((a) => a.status === 'FREE').length;
   const onTripCount = ambulances.filter(
@@ -60,31 +62,26 @@ export function FleetView({
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={seedingFleet}
-          onClick={onSeedDemoFleet}
-          className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 bg-emerald-500/10 hover:bg-emerald-500/15 disabled:opacity-50 border border-emerald-400/45 rounded-full transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-        >
-          <Plus className="h-3.5 w-3.5" />
-          {seedingFleet ? 'Seeding…' : 'Seed Demo Fleet'}
-        </button>
+        {hiddenCount > 0 && onRestoreHidden && (
+          <button
+            type="button"
+            onClick={onRestoreHidden}
+            className="h-8 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-[#6E6E73] hover:text-[#1D1D1F] bg-white/75 hover:bg-white border border-black/10 rounded-full transition-colors cursor-pointer"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            Restore hidden ({hiddenCount})
+          </button>
+        )}
       </div>
 
       {ambulances.length === 0 ? (
-        <div className="bg-white/70 backdrop-blur-2xl border border-white/80 shadow-[0_8px_32px_rgba(0,0,0,0.04)] rounded-3xl p-10 flex flex-col items-center gap-3 text-center">
+        <div className="bg-white/70 backdrop-blur-2xl border border-white/80 shadow-[0_8px_32px_rgba(0,0,0,0.04)] rounded-3xl p-10 flex flex-col items-center gap-2 text-center">
           <p className="text-sm font-semibold text-[#1D1D1F]">
             No live 1990 ambulances online
           </p>
-          <button
-            type="button"
-            disabled={seedingFleet}
-            onClick={onSeedDemoFleet}
-            className="h-9 px-4 inline-flex items-center gap-1.5 text-xs font-semibold bg-[#0071E3] hover:bg-[#0077ED] disabled:opacity-50 text-white rounded-full shadow-md shadow-blue-500/20 transition-all cursor-pointer"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            {seedingFleet ? 'Seeding…' : 'Seed Demo Fleet'}
-          </button>
+          <p className="text-xs text-[#6E6E73] max-w-sm">
+            Live units appear automatically when 1990 Driver App crews go online.
+          </p>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -124,17 +121,30 @@ export function FleetView({
                       </p>
                     </div>
                   </div>
-                  <span
-                    className={`px-2.5 py-0.5 text-xs font-semibold border rounded-full whitespace-nowrap shrink-0 ${getStatusBadge(
-                      unit.status
-                    )}`}
-                  >
-                    {unit.status === 'ON_TRIP' || unit.status === 'IN_TRIP'
-                      ? 'In Trip'
-                      : unit.status === 'FREE'
-                        ? 'Free'
-                        : 'Offline'}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={`px-2.5 py-0.5 text-xs font-semibold border rounded-full whitespace-nowrap shrink-0 ${getStatusBadge(
+                        unit.status
+                      )}`}
+                    >
+                      {unit.status === 'ON_TRIP' || unit.status === 'IN_TRIP'
+                        ? 'In Trip'
+                        : unit.status === 'FREE'
+                          ? 'Free'
+                          : 'Offline'}
+                    </span>
+                    {onRemoveAmbulance && (
+                      <button
+                        type="button"
+                        aria-label={`Remove ${unit.unitNumber}`}
+                        title={`Remove ${unit.unitNumber}`}
+                        onClick={() => onRemoveAmbulance(unit.ambulanceId)}
+                        className="h-7 w-7 inline-flex items-center justify-center rounded-full text-[#6E6E73] hover:text-red-600 hover:bg-red-500/10 transition-colors cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 <div className="space-y-1.5 text-xs text-[#6E6E73]">

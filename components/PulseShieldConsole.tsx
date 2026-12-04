@@ -20,6 +20,7 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
   onSnapshot,
   serverTimestamp,
   setDoc,
@@ -61,10 +62,10 @@ import {
   normalizeEmergencyDoc,
 } from '@/lib/dispatch-logic';
 import {
-  DEMO_FLEET_AMBULANCES,
   broadcastFleetSync,
+  filterLiveAmbulances,
   formatAllocatedHospitalEta,
-  mergeAmbulanceSources,
+  isFakeSeededAmbulance,
   mergeIncidentsWithModule4Patients,
   normalizeAmbulanceDoc,
   normalizeModule4PatientDoc,
@@ -82,6 +83,22 @@ const DEFAULT_ER_PREP: ErPrepChecklist = {
   surgeryStandby: false,
   iceNotified: false,
 };
+
+const HIDDEN_AMBULANCES_STORAGE_KEY = 'pulseshield_hidden_ambulances_v1';
+
+function loadHiddenAmbulanceIds(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = window.localStorage.getItem(HIDDEN_AMBULANCES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((v): v is string => typeof v === 'string' && v.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
+}
 
 function playAlertChime() {
   try {
@@ -139,7 +156,6 @@ export function PulseShieldConsole({
   const [searchQuery, setSearchQuery] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [busyAction, setBusyAction] = useState(false);
-  const [seedingFleet, setSeedingFleet] = useState(false);
   const [nowMs, setNowMs] = useState<number>(0);
 
   const [rawEmergencies, setRawEmergencies] = useState<EmergencyIncident[]>([]);
@@ -149,13 +165,16 @@ export function PulseShieldConsole({
   const [module4Ambulances, setModule4Ambulances] = useState<AmbulanceDoc[]>(
     []
   );
-  const [erAmbulances, setErAmbulances] = useState<AmbulanceDoc[]>([]);
+  const [hiddenAmbulanceIds, setHiddenAmbulanceIds] = useState<string[]>(() =>
+    loadHiddenAmbulanceIds()
+  );
   const [hospitals, setHospitals] = useState<HospitalFacility[]>([]);
   const [logs, setLogs] = useState<DispatchAuditLog[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
-  const [dispatchModalIncidentId, setDispatchModalIncidentId] = useState<
-    string | null
-  >(null);
+  const [dispatchModalState, setDispatchModalState] = useState<{
+    incidentId: string;
+    initialAmbulanceId?: string;
+  } | null>(null);
   const [erPrepMap, setErPrepMap] = useState<Record<string, ErPrepChecklist>>(
     {}
   );
@@ -168,9 +187,14 @@ export function PulseShieldConsole({
     [rawEmergencies, module4Patients]
   );
 
+  const hiddenIdSet = useMemo(
+    () => new Set(hiddenAmbulanceIds),
+    [hiddenAmbulanceIds]
+  );
+
   const ambulances = useMemo(
-    () => mergeAmbulanceSources(module4Ambulances, erAmbulances),
-    [module4Ambulances, erAmbulances]
+    () => filterLiveAmbulances(module4Ambulances, hiddenIdSet),
+    [module4Ambulances, hiddenIdSet]
   );
 
   // Client-only 1-second clock for live elapsed timers
@@ -196,7 +220,6 @@ export function PulseShieldConsole({
         setRawEmergencies([]);
         setModule4Patients([]);
         setModule4Ambulances([]);
-        setErAmbulances([]);
         setHospitals([]);
         setLogs([]);
         setSelectedId('');
@@ -259,26 +282,29 @@ export function PulseShieldConsole({
           )
         );
         setModule4Ambulances(units);
+
+        // Best-effort cleanup of any legacy fake seeded docs in dispatchDb/ambulances
+        for (const unit of units) {
+          if (isFakeSeededAmbulance(unit)) {
+            void deleteDoc(doc(dispatchDb, 'ambulances', unit.ambulanceId)).catch(
+              () => undefined
+            );
+          }
+        }
       },
       () => {
-        // Non-blocking: other signed-in operators still control Module 2 ER fleet
         setModule4Ambulances([]);
       }
     );
 
-    // Module 2 ER fleet ambulances: db/ambulances/{ambulanceId}
-    const unsubErAmbulances = onSnapshot(
-      collection(db, 'ambulances'),
-      (snap) => {
-        const units: AmbulanceDoc[] = snap.docs.map((d) =>
-          normalizeAmbulanceDoc(d.id, d.data() as Record<string, unknown>, 'er')
-        );
-        setErAmbulances(units);
-      },
-      () => {
-        setErAmbulances([]);
-      }
-    );
+    // One-time silent cleanup of all legacy fake seeded demo units in ER db/ambulances
+    void getDocs(collection(db, 'ambulances'))
+      .then((snap) => {
+        for (const d of snap.docs) {
+          void deleteDoc(doc(db, 'ambulances', d.id)).catch(() => undefined);
+        }
+      })
+      .catch(() => undefined);
 
     // Module 4 live patient dispatch progress: dispatchDb/patients/{patientId}
     const unsubPatients = onSnapshot(
@@ -348,7 +374,6 @@ export function PulseShieldConsole({
     return () => {
       unsubEmergencies();
       unsubModule4Ambulances();
-      unsubErAmbulances();
       unsubPatients();
       unsubHospitals();
       unsubLogs();
@@ -403,89 +428,8 @@ export function PulseShieldConsole({
   );
 
   /**
-   * Seeds 3 realistic FREE 1990 ambulances around Colombo / Ja-Ela / Gampaha
-   * into Module 2's ER database (accessible to any signed-in operator) and
-   * mirrors them to Module 4's database when permitted.
-   */
-  const handleSeedDemoFleet = async () => {
-    setSeedingFleet(true);
-    setActionError(null);
-    try {
-      if (user) {
-        const erBatch = writeBatch(db);
-        for (const unit of DEMO_FLEET_AMBULANCES) {
-          const unitId = unit.unitId || unit.ambulanceId;
-          erBatch.set(doc(db, 'ambulances', unitId), {
-            ambulanceId: unitId,
-            unitNumber: unit.unitNumber,
-            driverName: unit.driverName,
-            status: 'FREE',
-            gps: { lat: unit.gps.lat, lng: unit.gps.lng },
-            assignedEmergencyId: null,
-            activePatientId: null,
-            hasUnreadDispatch: false,
-            assignedMission: null,
-            updatedAt: serverTimestamp(),
-          });
-        }
-        await erBatch.commit();
-
-        // Best-effort mirror to Module 4 database when allowed by Module 4 rules
-        const m4Batch = writeBatch(dispatchDb);
-        for (const unit of DEMO_FLEET_AMBULANCES) {
-          const unitId = unit.unitId || unit.ambulanceId;
-          m4Batch.set(
-            doc(dispatchDb, 'ambulances', unitId),
-            {
-              unitId,
-              userId: user.uid,
-              driverName: unit.driverName,
-              status: 'FREE',
-              lat: unit.gps.lat,
-              lng: unit.gps.lng,
-              activePatientId: null,
-              hasUnreadDispatch: false,
-              assignedMission: null,
-              lastUpdated: serverTimestamp(),
-            },
-            { merge: true }
-          );
-        }
-        await m4Batch.commit().catch(() => undefined);
-      } else {
-        setErAmbulances(
-          DEMO_FLEET_AMBULANCES.map((u) => ({
-            ...u,
-            sourceDb: 'er',
-            updatedAtMs: Date.now(),
-          }))
-        );
-      }
-      broadcastFleetSync({ type: 'FLEET_SEEDED', timestamp: Date.now() });
-      showNotice('3 FREE 1990 units seeded');
-    } catch (error) {
-      logFirestoreError(error, OperationType.WRITE, 'ambulances');
-      setErAmbulances((prev) => {
-        const existingIds = new Set(prev.map((u) => u.ambulanceId));
-        const additions = DEMO_FLEET_AMBULANCES.filter(
-          (u) => !existingIds.has(u.ambulanceId)
-        ).map((u) => ({
-          ...u,
-          sourceDb: 'er' as const,
-          updatedAtMs: Date.now(),
-        }));
-        return additions.length > 0 ? [...prev, ...additions] : prev;
-      });
-      broadcastFleetSync({ type: 'FLEET_SEEDED', timestamp: Date.now() });
-      showNotice('Demo fleet ready');
-    } finally {
-      setSeedingFleet(false);
-    }
-  };
-
-  /**
    * 1-Click Atomic Allocation (also used by Quick Allocate button):
-   * Syncs Module 4 database when permitted and always updates Module 2 ER state.
+   * Syncs Module 4 database and updates Module 2 ER state.
    */
   const handleAllocateToDriver = async (
     incidentId: string,
@@ -511,12 +455,7 @@ export function PulseShieldConsole({
         formattedEta
       );
       await appendAuditLog(incidentId, 'DISPATCHED', summary);
-      if (ambulance.sourceDb === 'er') {
-        showNotice(`${summary} (ER demo unit)`);
-        setActionError(
-          `${ambulance.unitNumber} is a local ER demo unit. Select a "Live App" ambulance to notify the 1990 Driver App.`
-        );
-      } else if (!outcome.ambulanceNotified) {
+      if (!outcome.ambulanceNotified) {
         showNotice(`${summary} (ER synced only)`);
         setActionError(
           `ER updated, but Module 4 Driver App was NOT notified (${
@@ -549,13 +488,8 @@ export function PulseShieldConsole({
     formattedEta: string,
     outcome: DispatchOutcome
   ) => {
-    setDispatchModalIncidentId(null);
-    if (ambulance.sourceDb === 'er') {
-      showNotice(`Dispatched ${ambulance.unitNumber} (ER demo unit)`);
-      setActionError(
-        `${ambulance.unitNumber} is a local ER demo unit. Select a "Live App" ambulance to notify the 1990 Driver App.`
-      );
-    } else if (!outcome.ambulanceNotified) {
+    setDispatchModalState(null);
+    if (!outcome.ambulanceNotified) {
       showNotice(`ER Dispatched — ${ambulance.unitNumber} not notified`);
       setActionError(
         `ER updated, but Module 4 Driver App was NOT notified (${
@@ -838,32 +772,6 @@ export function PulseShieldConsole({
     const targetUnit = ambulances.find((a) => a.ambulanceId === ambulanceId);
     const normalizedStatus = status === 'ON_TRIP' ? 'IN_TRIP' : status;
 
-    if (targetUnit?.sourceDb === 'er') {
-      try {
-        const erPayload: Record<string, unknown> = {
-          status: normalizedStatus,
-          updatedAt: serverTimestamp(),
-        };
-        if (normalizedStatus === 'FREE' || normalizedStatus === 'OFFLINE') {
-          erPayload.assignedEmergencyId = null;
-          erPayload.activePatientId = null;
-          erPayload.hasUnreadDispatch = false;
-          erPayload.assignedMission = null;
-        }
-        await updateDoc(doc(db, 'ambulances', ambulanceId), erPayload);
-        broadcastFleetSync({
-          type: 'STATUS_UPDATED',
-          ambulanceId,
-          timestamp: Date.now(),
-        });
-        showNotice(`${targetUnit.unitNumber} set to ${normalizedStatus}`);
-      } catch (error) {
-        logFirestoreError(error, OperationType.UPDATE, `ambulances/${ambulanceId}`);
-        setActionError(`Unable to update ${targetUnit.unitNumber} status.`);
-      }
-      return;
-    }
-
     // Live Module 4 unit in dispatchDb
     const m4Payload: Record<string, unknown> = {
       status: normalizedStatus,
@@ -909,6 +817,45 @@ export function PulseShieldConsole({
       }
     }
   };
+
+  const handleRemoveAmbulance = useCallback(
+    async (ambulanceId: string) => {
+      if (!ambulanceId) return;
+      const targetUnit = module4Ambulances.find(
+        (a) => a.ambulanceId === ambulanceId
+      );
+      setHiddenAmbulanceIds((prev) => {
+        if (prev.includes(ambulanceId)) return prev;
+        const next = [...prev, ambulanceId];
+        try {
+          window.localStorage.setItem(
+            HIDDEN_AMBULANCES_STORAGE_KEY,
+            JSON.stringify(next)
+          );
+        } catch {
+          // Ignore storage quota errors
+        }
+        return next;
+      });
+      // Best-effort permanent deletion in both Firestore databases
+      void deleteDoc(doc(dispatchDb, 'ambulances', ambulanceId)).catch(
+        () => undefined
+      );
+      void deleteDoc(doc(db, 'ambulances', ambulanceId)).catch(() => undefined);
+      showNotice(`Removed ${targetUnit?.unitNumber || ambulanceId}`);
+    },
+    [module4Ambulances, showNotice]
+  );
+
+  const handleRestoreHiddenAmbulances = useCallback(() => {
+    setHiddenAmbulanceIds([]);
+    try {
+      window.localStorage.removeItem(HIDDEN_AMBULANCES_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    showNotice('Restored hidden units');
+  }, [showNotice]);
 
   const handleAdjustTraumaBay = async (hospitalId: string, delta: number) => {
     if (!user) return;
@@ -1256,7 +1203,7 @@ export function PulseShieldConsole({
                     onDeleteIncident={handleDeleteIncident}
                     onClearResolved={handleClearResolved}
                     onOpenDispatchModal={(inc) =>
-                      setDispatchModalIncidentId(inc.id)
+                      setDispatchModalState({ incidentId: inc.id })
                     }
                   />
                 </div>
@@ -1272,13 +1219,14 @@ export function PulseShieldConsole({
                     }
                     nowMs={nowMs}
                     busyAction={busyAction}
-                    seedingFleet={seedingFleet}
                     onAllocateToDriver={handleAllocateToDriver}
-                    onOpenDispatchModal={(inc) =>
-                      setDispatchModalIncidentId(inc.id)
+                    onOpenDispatchModal={(inc, initialAmbulanceId) =>
+                      setDispatchModalState({
+                        incidentId: inc.id,
+                        initialAmbulanceId,
+                      })
                     }
                     onManualDispatch={handleManualDispatch}
-                    onSeedDemoFleet={handleSeedDemoFleet}
                     onUpdateEta={handleUpdateEta}
                     onResolve={handleResolve}
                     onReopen={handleReopen}
@@ -1293,9 +1241,10 @@ export function PulseShieldConsole({
               <FleetView
                 ambulances={ambulances}
                 currentUserUid={user.uid}
-                seedingFleet={seedingFleet}
-                onSeedDemoFleet={handleSeedDemoFleet}
+                hiddenCount={hiddenAmbulanceIds.length}
                 onUpdateStatus={handleUpdateAmbulanceStatus}
+                onRemoveAmbulance={handleRemoveAmbulance}
+                onRestoreHidden={handleRestoreHiddenAmbulances}
               />
             )}
 
@@ -1321,21 +1270,25 @@ export function PulseShieldConsole({
             )}
           </main>
 
-          {dispatchModalIncidentId &&
+          {dispatchModalState &&
             (() => {
               const targetIncident = incidents.find(
-                (i) => i.id === dispatchModalIncidentId
+                (i) => i.id === dispatchModalState.incidentId
               );
               if (!targetIncident) return null;
               return (
                 <DispatchAllocationModal
+                  key={`${targetIncident.id}:${dispatchModalState.initialAmbulanceId || ''}`}
                   incident={targetIncident}
                   fallbackAmbulances={ambulances}
+                  initialSelectedAmbulanceId={
+                    dispatchModalState.initialAmbulanceId
+                  }
+                  hiddenAmbulanceIds={hiddenAmbulanceIds}
                   googleMapsApiKey={googleMapsApiKey}
-                  onClose={() => setDispatchModalIncidentId(null)}
+                  onClose={() => setDispatchModalState(null)}
                   onDispatchCompleted={handleModalDispatchCompleted}
-                  onSeedDemoFleet={handleSeedDemoFleet}
-                  seedingFleet={seedingFleet}
+                  onRemoveAmbulance={handleRemoveAmbulance}
                 />
               );
             })()}

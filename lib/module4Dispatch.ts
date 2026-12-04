@@ -46,8 +46,6 @@ export async function dispatchPatientToModule4(
   let module4Error: string | null = null;
   let erSynced = false;
 
-  const isLiveModule4Unit = ambulance.sourceDb !== 'er';
-
   // 1. Sync to Module 4's named database
   try {
     const batch = writeBatch(dispatchDb);
@@ -61,31 +59,27 @@ export async function dispatchPatientToModule4(
       { merge: true }
     );
 
-    if (isLiveModule4Unit) {
-      batch.update(doc(dispatchDb, 'ambulances', payloads.unitDocId), {
-        ...payloads.ambulanceData,
-        lastUpdated: serverTimestamp(),
-      });
-    }
+    batch.update(doc(dispatchDb, 'ambulances', payloads.unitDocId), {
+      ...payloads.ambulanceData,
+      lastUpdated: serverTimestamp(),
+    });
 
     await batch.commit();
     patientWritten = true;
-    ambulanceNotified = isLiveModule4Unit;
+    ambulanceNotified = true;
   } catch (batchErr) {
     // Retry independently so one collection's rules don't roll back the other
     const errors: string[] = [];
 
-    if (isLiveModule4Unit) {
-      try {
-        await updateDoc(doc(dispatchDb, 'ambulances', payloads.unitDocId), {
-          ...payloads.ambulanceData,
-          lastUpdated: serverTimestamp(),
-        });
-        ambulanceNotified = true;
-      } catch (ambErr) {
-        const msg = ambErr instanceof Error ? ambErr.message : String(ambErr);
-        errors.push(`ambulances/${payloads.unitDocId}: ${msg}`);
-      }
+    try {
+      await updateDoc(doc(dispatchDb, 'ambulances', payloads.unitDocId), {
+        ...payloads.ambulanceData,
+        lastUpdated: serverTimestamp(),
+      });
+      ambulanceNotified = true;
+    } catch (ambErr) {
+      const msg = ambErr instanceof Error ? ambErr.message : String(ambErr);
+      errors.push(`ambulances/${payloads.unitDocId}: ${msg}`);
     }
 
     try {
@@ -105,13 +99,17 @@ export async function dispatchPatientToModule4(
 
     if (errors.length > 0) {
       module4Error = errors.join(' | ');
-    } else if (!ambulanceNotified && isLiveModule4Unit) {
+    } else if (!ambulanceNotified) {
       module4Error =
         batchErr instanceof Error ? batchErr.message : String(batchErr);
     }
 
     // If incident ONLY exists in Module 4 patients and both failed, surface error
-    if (incident.sourceCollection === 'patients' && !patientWritten && !ambulanceNotified) {
+    if (
+      incident.sourceCollection === 'patients' &&
+      !patientWritten &&
+      !ambulanceNotified
+    ) {
       logFirestoreError(
         batchErr,
         OperationType.UPDATE,
@@ -125,7 +123,7 @@ export async function dispatchPatientToModule4(
     }
   }
 
-  // 2. Always sync Module 2 ER database (emergencies + ER fleet ambulance)
+  // 2. Sync Module 2 ER emergency status
   if (incident.sourceCollection !== 'patients') {
     await updateDoc(doc(db, 'emergencies', incident.id), {
       status: 'DISPATCHED',
@@ -134,34 +132,6 @@ export async function dispatchPatientToModule4(
       dispatchedAt: serverTimestamp(),
     });
     erSynced = true;
-  }
-
-  if (ambulance.sourceDb === 'er' || !ambulanceNotified) {
-    await setDoc(
-      doc(db, 'ambulances', payloads.unitDocId),
-      {
-        ambulanceId: payloads.unitDocId,
-        unitNumber: ambulance.unitNumber.slice(0, 48) || payloads.unitDocId,
-        driverName: ambulance.driverName.slice(0, 100) || '1990 Driver',
-        status: 'IN_TRIP',
-        gps: {
-          lat: Number.isFinite(ambulance.gps.lat) ? ambulance.gps.lat : 6.9271,
-          lng: Number.isFinite(ambulance.gps.lng) ? ambulance.gps.lng : 79.8612,
-        },
-        assignedEmergencyId: incident.id,
-        activePatientId: incident.id,
-        hasUnreadDispatch: true,
-        assignedMission: payloads.ambulanceData.assignedMission,
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    ).catch((err) => {
-      logFirestoreError(
-        err,
-        OperationType.WRITE,
-        `ambulances/${payloads.unitDocId}`
-      );
-    });
   }
 
   broadcastFleetSync({
@@ -174,7 +144,7 @@ export async function dispatchPatientToModule4(
   });
 
   return {
-    module4Synced: isLiveModule4Unit ? ambulanceNotified && patientWritten : patientWritten,
+    module4Synced: ambulanceNotified && patientWritten,
     ambulanceNotified,
     patientWritten,
     module4Error,
@@ -213,25 +183,13 @@ export async function resolveIncidentAcrossModules(
   );
 
   for (const unit of assignedUnits) {
-    if (unit.sourceDb !== 'er') {
-      tasks.push(
-        updateDoc(doc(dispatchDb, 'ambulances', unit.ambulanceId), {
-          status: 'FREE',
-          activePatientId: null,
-          hasUnreadDispatch: false,
-          assignedMission: null,
-          lastUpdated: serverTimestamp(),
-        }).catch(() => undefined)
-      );
-    }
     tasks.push(
-      updateDoc(doc(db, 'ambulances', unit.ambulanceId), {
+      updateDoc(doc(dispatchDb, 'ambulances', unit.ambulanceId), {
         status: 'FREE',
-        assignedEmergencyId: null,
         activePatientId: null,
         hasUnreadDispatch: false,
         assignedMission: null,
-        updatedAt: serverTimestamp(),
+        lastUpdated: serverTimestamp(),
       }).catch(() => undefined)
     );
   }
