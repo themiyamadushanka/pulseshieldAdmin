@@ -23,11 +23,20 @@ import {
   X,
 } from 'lucide-react';
 import { collection, onSnapshot } from 'firebase/firestore';
-import { dispatchDb } from '@/lib/firebase';
+import {
+  dispatchDb,
+  logFirestoreError,
+  OperationType,
+} from '@/lib/firebase';
 import {
   dispatchPatientToModule4,
   type DispatchOutcome,
 } from '@/lib/module4Dispatch';
+import {
+  classifyFirestoreSyncError,
+  type FleetSyncStatus,
+} from '@/lib/module4Access';
+import { Module4AccessAlert } from './Module4AccessAlert';
 import type { AmbulanceDoc, EmergencyIncident } from '@/lib/types';
 import {
   calculateHaversineKm,
@@ -47,6 +56,9 @@ interface DispatchAllocationModalProps {
   initialSelectedAmbulanceId?: string;
   hiddenAmbulanceIds?: string[];
   googleMapsApiKey?: string;
+  userEmail?: string | null;
+  initialFleetSyncStatus?: FleetSyncStatus;
+  onRetryFleetSync?: () => void;
   onClose: () => void;
   onDispatchCompleted: (
     incidentId: string,
@@ -107,12 +119,20 @@ export function DispatchAllocationModal({
   initialSelectedAmbulanceId = '',
   hiddenAmbulanceIds = [],
   googleMapsApiKey = '',
+  userEmail = null,
+  initialFleetSyncStatus = 'loading',
+  onRetryFleetSync,
   onClose,
   onDispatchCompleted,
   onRemoveAmbulance,
 }: DispatchAllocationModalProps) {
   const [rawM4Ambulances, setRawM4Ambulances] = useState<AmbulanceDoc[]>([]);
   const [m4Loaded, setM4Loaded] = useState(false);
+  const [m4SyncStatus, setM4SyncStatus] = useState<FleetSyncStatus>(
+    initialFleetSyncStatus
+  );
+  const [m4SyncError, setM4SyncError] = useState<string | null>(null);
+  const [m4RetryNonce, setM4RetryNonce] = useState(0);
   const [selectedAmbulanceId, setSelectedAmbulanceId] = useState<string>(
     initialSelectedAmbulanceId
   );
@@ -182,9 +202,19 @@ export function DispatchAllocationModal({
           )
         );
         setRawM4Ambulances(docs);
+        setM4SyncStatus('connected');
+        setM4SyncError(null);
         setM4Loaded(true);
       },
-      () => {
+      (error) => {
+        logFirestoreError(
+          error,
+          OperationType.LIST,
+          'dispatchDb/ambulances (modal)'
+        );
+        const classified = classifyFirestoreSyncError(error);
+        setM4SyncStatus(classified.status);
+        setM4SyncError(classified.message);
         setRawM4Ambulances([]);
         setM4Loaded(true);
       }
@@ -192,7 +222,14 @@ export function DispatchAllocationModal({
     return () => {
       unsubM4();
     };
-  }, []);
+  }, [m4RetryNonce]);
+
+  const handleRetryModalFleet = () => {
+    setM4SyncStatus('loading');
+    setM4SyncError(null);
+    setM4RetryNonce((n) => n + 1);
+    onRetryFleetSync?.();
+  };
 
   // Use live Module 4 ambulances, falling back to filtered console props while loading
   const allAmbulances = useMemo(() => {
@@ -566,15 +603,26 @@ export function DispatchAllocationModal({
 
             <div className="flex-1 overflow-y-auto p-3 flex flex-col gap-2">
               {rankedFree.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-black/15 p-5 text-center flex flex-col items-center gap-1.5">
-                  <Truck className="h-6 w-6 text-[#6E6E73]/60" />
-                  <p className="text-xs font-semibold text-[#1D1D1F]">
-                    No FREE ambulances online
-                  </p>
-                  <p className="text-[11px] text-[#6E6E73]">
-                    Waiting for a live 1990 Driver App unit to go FREE.
-                  </p>
-                </div>
+                m4SyncStatus === 'permission_denied' ||
+                m4SyncStatus === 'error' ? (
+                  <Module4AccessAlert
+                    status={m4SyncStatus}
+                    errorMessage={m4SyncError}
+                    userEmail={userEmail}
+                    compact
+                    onRetry={handleRetryModalFleet}
+                  />
+                ) : (
+                  <div className="rounded-2xl border border-dashed border-black/15 p-5 text-center flex flex-col items-center gap-1.5">
+                    <Truck className="h-6 w-6 text-[#6E6E73]/60" />
+                    <p className="text-xs font-semibold text-[#1D1D1F]">
+                      No FREE ambulances online
+                    </p>
+                    <p className="text-[11px] text-[#6E6E73]">
+                      Waiting for a live 1990 Driver App unit to go FREE.
+                    </p>
+                  </div>
+                )
               ) : (
                 rankedFree.map((entry, idx) => {
                   const isNearest = idx === 0;

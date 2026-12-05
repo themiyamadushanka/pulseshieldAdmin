@@ -1,13 +1,18 @@
 'use client';
 
 import React from 'react';
-import { MapPin, RotateCcw, Trash2, Truck, User } from 'lucide-react';
+import { Loader2, MapPin, RotateCcw, ShieldAlert, Trash2, Truck, User } from 'lucide-react';
 import type { AmbulanceDoc, AmbulanceStatus } from '@/lib/types';
+import type { FleetSyncStatus } from '@/lib/module4Access';
 
 interface FleetViewProps {
   ambulances: AmbulanceDoc[];
   currentUserUid?: string;
   hiddenCount?: number;
+  fleetSyncStatus?: FleetSyncStatus;
+  fleetSyncError?: string | null;
+  userEmail?: string | null;
+  onRetryFleetSync?: () => void;
   onUpdateStatus: (ambulanceId: string, status: AmbulanceStatus) => void;
   onRemoveAmbulance?: (ambulanceId: string) => void;
   onRestoreHidden?: () => void;
@@ -33,6 +38,10 @@ export function FleetView({
   ambulances,
   currentUserUid = '',
   hiddenCount = 0,
+  fleetSyncStatus = 'connected',
+  fleetSyncError = null,
+  userEmail = null,
+  onRetryFleetSync,
   onUpdateStatus,
   onRemoveAmbulance,
   onRestoreHidden,
@@ -75,14 +84,48 @@ export function FleetView({
       </div>
 
       {ambulances.length === 0 ? (
-        <div className="bg-white/70 backdrop-blur-2xl border border-white/80 shadow-[0_8px_32px_rgba(0,0,0,0.04)] rounded-3xl p-10 flex flex-col items-center gap-2 text-center">
-          <p className="text-sm font-semibold text-[#1D1D1F]">
-            No live 1990 ambulances online
-          </p>
-          <p className="text-xs text-[#6E6E73] max-w-sm">
-            Live units appear automatically when 1990 Driver App crews go online.
-          </p>
-        </div>
+        fleetSyncStatus === 'permission_denied' ||
+        fleetSyncStatus === 'error' ? (
+          <div className="bg-white/70 backdrop-blur-2xl border border-amber-300/70 shadow-[0_8px_32px_rgba(0,0,0,0.04)] rounded-3xl p-10 flex flex-col items-center gap-2 text-center">
+            <ShieldAlert className="h-6 w-6 text-amber-700" />
+            <p className="text-sm font-semibold text-[#1D1D1F]">
+              {fleetSyncStatus === 'permission_denied'
+                ? 'Live fleet hidden by Module 4 Firestore rules'
+                : 'Unable to reach Module 4 live fleet'}
+            </p>
+            <p className="text-xs text-[#6E6E73] max-w-md">
+              {fleetSyncStatus === 'permission_denied'
+                ? `Use the alert above to copy and deploy Module 4's updated rules for ${userEmail || 'your Google account'}, then click Retry Sync.`
+                : fleetSyncError || 'Use Retry Sync above to reconnect.'}
+            </p>
+            {onRetryFleetSync && (
+              <button
+                type="button"
+                onClick={onRetryFleetSync}
+                className="mt-1 h-8 px-4 text-xs font-semibold text-white bg-[#0071E3] hover:bg-blue-700 rounded-full transition-colors cursor-pointer"
+              >
+                Retry Sync
+              </button>
+            )}
+          </div>
+        ) : fleetSyncStatus === 'loading' ? (
+          <div className="bg-white/70 backdrop-blur-2xl border border-white/80 shadow-[0_8px_32px_rgba(0,0,0,0.04)] rounded-3xl p-10 flex flex-col items-center gap-2 text-center">
+            <Loader2 className="h-5 w-5 animate-spin text-[#0071E3]" />
+            <p className="text-sm font-semibold text-[#1D1D1F]">
+              Syncing live 1990 fleet…
+            </p>
+          </div>
+        ) : (
+          <div className="bg-white/70 backdrop-blur-2xl border border-white/80 shadow-[0_8px_32px_rgba(0,0,0,0.04)] rounded-3xl p-10 flex flex-col items-center gap-2 text-center">
+            <p className="text-sm font-semibold text-[#1D1D1F]">
+              No live 1990 ambulances online
+            </p>
+            <p className="text-xs text-[#6E6E73] max-w-sm">
+              Live units appear automatically when 1990 Driver App crews go
+              online.
+            </p>
+          </div>
+        )
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {ambulances.map((unit) => {

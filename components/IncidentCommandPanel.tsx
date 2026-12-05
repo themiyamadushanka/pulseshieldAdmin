@@ -34,6 +34,7 @@ import {
 import { recommendNearestAmbulance } from '@/lib/geminiAllocator';
 import { StatusPill } from './IncidentQueue';
 import { FleetMap } from './FleetMap';
+import type { FleetSyncStatus } from '@/lib/module4Access';
 
 interface IncidentCommandPanelProps {
   incident: EmergencyIncident | null;
@@ -42,6 +43,8 @@ interface IncidentCommandPanelProps {
   erPrep: ErPrepChecklist;
   nowMs: number;
   busyAction: boolean;
+  googleMapsApiKey?: string;
+  fleetSyncStatus?: FleetSyncStatus;
   onAllocateToDriver: (
     incidentId: string,
     ambulance: AmbulanceDoc,
@@ -71,6 +74,8 @@ export function IncidentCommandPanel({
   erPrep,
   nowMs,
   busyAction,
+  googleMapsApiKey = '',
+  fleetSyncStatus = 'connected',
   onAllocateToDriver,
   onOpenDispatchModal,
   onManualDispatch,
@@ -675,6 +680,8 @@ export function IncidentCommandPanel({
             ambulances={ambulances}
             selectedAmbulanceId={selectedAmbulanceId}
             onSelectAmbulance={handleSelectAmbulance}
+            googleMapsApiKey={googleMapsApiKey}
+            fleetSyncStatus={fleetSyncStatus}
           />
         </div>
       </div>

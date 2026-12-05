@@ -70,9 +70,14 @@ import {
   normalizeAmbulanceDoc,
   normalizeModule4PatientDoc,
 } from '@/lib/fleetUtils';
+import {
+  classifyFirestoreSyncError,
+  type FleetSyncStatus,
+} from '@/lib/module4Access';
 import { IncidentQueue } from './IncidentQueue';
 import { IncidentCommandPanel } from './IncidentCommandPanel';
 import { FleetView } from './FleetView';
+import { Module4AccessAlert } from './Module4AccessAlert';
 import { HospitalsView } from './HospitalsView';
 import { DispatchLogView } from './DispatchLogView';
 import { DispatchAllocationModal } from './DispatchAllocationModal';
@@ -165,6 +170,10 @@ export function PulseShieldConsole({
   const [module4Ambulances, setModule4Ambulances] = useState<AmbulanceDoc[]>(
     []
   );
+  const [fleetSyncStatus, setFleetSyncStatus] =
+    useState<FleetSyncStatus>('loading');
+  const [fleetSyncError, setFleetSyncError] = useState<string | null>(null);
+  const [fleetRetryNonce, setFleetRetryNonce] = useState(0);
   const [hiddenAmbulanceIds, setHiddenAmbulanceIds] = useState<string[]>(() =>
     loadHiddenAmbulanceIds()
   );
@@ -220,12 +229,17 @@ export function PulseShieldConsole({
         setRawEmergencies([]);
         setModule4Patients([]);
         setModule4Ambulances([]);
+        setFleetSyncStatus('loading');
+        setFleetSyncError(null);
         setHospitals([]);
         setLogs([]);
         setSelectedId('');
         setErPrepMap({});
         prevCriticalIdsRef.current = new Set();
         initialEmergenciesLoadedRef.current = false;
+      } else {
+        setFleetSyncStatus('loading');
+        setFleetSyncError(null);
       }
     });
     return () => unsub();
@@ -270,33 +284,6 @@ export function PulseShieldConsole({
       }
     );
 
-    // Module 4 live ambulance locations: dispatchDb/ambulances/{unitId}
-    const unsubModule4Ambulances = onSnapshot(
-      collection(dispatchDb, 'ambulances'),
-      (snap) => {
-        const units: AmbulanceDoc[] = snap.docs.map((d) =>
-          normalizeAmbulanceDoc(
-            d.id,
-            d.data() as Record<string, unknown>,
-            'module4'
-          )
-        );
-        setModule4Ambulances(units);
-
-        // Best-effort cleanup of any legacy fake seeded docs in dispatchDb/ambulances
-        for (const unit of units) {
-          if (isFakeSeededAmbulance(unit)) {
-            void deleteDoc(doc(dispatchDb, 'ambulances', unit.ambulanceId)).catch(
-              () => undefined
-            );
-          }
-        }
-      },
-      () => {
-        setModule4Ambulances([]);
-      }
-    );
-
     // One-time silent cleanup of all legacy fake seeded demo units in ER db/ambulances
     void getDocs(collection(db, 'ambulances'))
       .then((snap) => {
@@ -305,20 +292,6 @@ export function PulseShieldConsole({
         }
       })
       .catch(() => undefined);
-
-    // Module 4 live patient dispatch progress: dispatchDb/patients/{patientId}
-    const unsubPatients = onSnapshot(
-      collection(dispatchDb, 'patients'),
-      (snap) => {
-        const list: Module4PatientDoc[] = snap.docs.map((d) =>
-          normalizeModule4PatientDoc(d.id, d.data() as Record<string, unknown>)
-        );
-        setModule4Patients(list);
-      },
-      () => {
-        setModule4Patients([]);
-      }
-    );
 
     const unsubHospitals = onSnapshot(
       collection(db, 'hospitals'),
@@ -373,12 +346,77 @@ export function PulseShieldConsole({
 
     return () => {
       unsubEmergencies();
-      unsubModule4Ambulances();
-      unsubPatients();
       unsubHospitals();
       unsubLogs();
     };
   }, [authReady, user, soundEnabled]);
+
+  // Real-time Module 4 live fleet & patient progress listeners (isolated so Retry only restarts Module 4)
+  useEffect(() => {
+    if (!authReady || !user) return;
+
+    const unsubModule4Ambulances = onSnapshot(
+      collection(dispatchDb, 'ambulances'),
+      (snap) => {
+        const units: AmbulanceDoc[] = snap.docs.map((d) =>
+          normalizeAmbulanceDoc(
+            d.id,
+            d.data() as Record<string, unknown>,
+            'module4'
+          )
+        );
+        setModule4Ambulances(units);
+        setFleetSyncStatus('connected');
+        setFleetSyncError(null);
+
+        // Best-effort cleanup of any legacy fake seeded docs in dispatchDb/ambulances
+        for (const unit of units) {
+          if (isFakeSeededAmbulance(unit)) {
+            void deleteDoc(doc(dispatchDb, 'ambulances', unit.ambulanceId)).catch(
+              () => undefined
+            );
+          }
+        }
+      },
+      (error) => {
+        logFirestoreError(error, OperationType.LIST, 'dispatchDb/ambulances');
+        const classified = classifyFirestoreSyncError(error);
+        setFleetSyncStatus(classified.status);
+        setFleetSyncError(classified.message);
+        setModule4Ambulances([]);
+      }
+    );
+
+    const unsubPatients = onSnapshot(
+      collection(dispatchDb, 'patients'),
+      (snap) => {
+        const list: Module4PatientDoc[] = snap.docs.map((d) =>
+          normalizeModule4PatientDoc(d.id, d.data() as Record<string, unknown>)
+        );
+        setModule4Patients(list);
+      },
+      (error) => {
+        logFirestoreError(error, OperationType.LIST, 'dispatchDb/patients');
+        const classified = classifyFirestoreSyncError(error);
+        setFleetSyncStatus((curr) =>
+          curr === 'permission_denied' ? curr : classified.status
+        );
+        setFleetSyncError((curr) => curr ?? classified.message);
+        setModule4Patients([]);
+      }
+    );
+
+    return () => {
+      unsubModule4Ambulances();
+      unsubPatients();
+    };
+  }, [authReady, user, fleetRetryNonce]);
+
+  const handleRetryFleetSync = useCallback(() => {
+    setFleetSyncStatus('loading');
+    setFleetSyncError(null);
+    setFleetRetryNonce((n) => n + 1);
+  }, []);
 
   const showNotice = useCallback((msg: string) => {
     setSyncNotice(msg);
@@ -1095,6 +1133,16 @@ export function PulseShieldConsole({
               </div>
             )}
 
+            {(fleetSyncStatus === 'permission_denied' ||
+              fleetSyncStatus === 'error') && (
+              <Module4AccessAlert
+                status={fleetSyncStatus}
+                errorMessage={fleetSyncError}
+                userEmail={user.email}
+                onRetry={handleRetryFleetSync}
+              />
+            )}
+
             {syncNotice && (
               <div
                 role="status"
@@ -1147,21 +1195,41 @@ export function PulseShieldConsole({
                 </div>
               </div>
 
-              <div className="bg-emerald-500/10 backdrop-blur-2xl border border-emerald-400/50 shadow-[0_8px_32px_rgba(0,0,0,0.04)] rounded-3xl p-3.5 sm:p-4">
+              <div
+                className={`backdrop-blur-2xl shadow-[0_8px_32px_rgba(0,0,0,0.04)] rounded-3xl p-3.5 sm:p-4 border ${
+                  fleetSyncStatus === 'permission_denied'
+                    ? 'bg-amber-500/10 border-amber-400/60'
+                    : 'bg-emerald-500/10 border-emerald-400/50'
+                }`}
+              >
                 <div className="flex items-center justify-between text-xs font-medium text-[#6E6E73]">
                   <span>Free Ambulances</span>
-                  <Ambulance className="h-4 w-4 text-emerald-600" />
+                  <Ambulance
+                    className={`h-4 w-4 ${
+                      fleetSyncStatus === 'permission_denied'
+                        ? 'text-amber-700'
+                        : 'text-emerald-600'
+                    }`}
+                  />
                 </div>
                 <div
                   data-testid="kpi-free-ambulances"
                   className="mt-1.5 flex items-baseline gap-2 tabular-nums"
                 >
-                  <span className="text-2xl sm:text-[28px] leading-tight font-bold text-emerald-700">
-                    {kpis.freeAmbulanceCount} Free
-                  </span>
-                  <span className="text-xs font-semibold text-[#6E6E73]">
-                    • {kpis.onTripAmbulanceCount} On Trip
-                  </span>
+                  {fleetSyncStatus === 'permission_denied' ? (
+                    <span className="text-lg sm:text-xl leading-tight font-bold text-amber-800">
+                      Rules Blocked
+                    </span>
+                  ) : (
+                    <>
+                      <span className="text-2xl sm:text-[28px] leading-tight font-bold text-emerald-700">
+                        {kpis.freeAmbulanceCount} Free
+                      </span>
+                      <span className="text-xs font-semibold text-[#6E6E73]">
+                        · {kpis.onTripAmbulanceCount} On Trip
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1219,6 +1287,8 @@ export function PulseShieldConsole({
                     }
                     nowMs={nowMs}
                     busyAction={busyAction}
+                    googleMapsApiKey={googleMapsApiKey}
+                    fleetSyncStatus={fleetSyncStatus}
                     onAllocateToDriver={handleAllocateToDriver}
                     onOpenDispatchModal={(inc, initialAmbulanceId) =>
                       setDispatchModalState({
@@ -1242,6 +1312,10 @@ export function PulseShieldConsole({
                 ambulances={ambulances}
                 currentUserUid={user.uid}
                 hiddenCount={hiddenAmbulanceIds.length}
+                fleetSyncStatus={fleetSyncStatus}
+                fleetSyncError={fleetSyncError}
+                userEmail={user.email}
+                onRetryFleetSync={handleRetryFleetSync}
                 onUpdateStatus={handleUpdateAmbulanceStatus}
                 onRemoveAmbulance={handleRemoveAmbulance}
                 onRestoreHidden={handleRestoreHiddenAmbulances}
@@ -1286,6 +1360,9 @@ export function PulseShieldConsole({
                   }
                   hiddenAmbulanceIds={hiddenAmbulanceIds}
                   googleMapsApiKey={googleMapsApiKey}
+                  userEmail={user.email}
+                  initialFleetSyncStatus={fleetSyncStatus}
+                  onRetryFleetSync={handleRetryFleetSync}
                   onClose={() => setDispatchModalState(null)}
                   onDispatchCompleted={handleModalDispatchCompleted}
                   onRemoveAmbulance={handleRemoveAmbulance}

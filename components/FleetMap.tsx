@@ -1,29 +1,89 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
-import L from 'leaflet';
-import 'leaflet/dist/leaflet.css';
-import { Check, Copy, ExternalLink, Navigation } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  APILoadingStatus,
+  APIProvider,
+  AdvancedMarker,
+  Map as GoogleMap,
+  Polyline,
+  useApiLoadingStatus,
+  useMap,
+} from '@vis.gl/react-google-maps';
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  ExternalLink,
+  Loader2,
+  Navigation,
+  Truck,
+} from 'lucide-react';
 import type { AmbulanceDoc, EmergencyIncident } from '@/lib/types';
 import {
   calculateHaversineKm,
+  estimateFallbackEta,
+  isAmbulanceBusy,
   spreadOverlappingCoords,
 } from '@/lib/fleetUtils';
+import type { FleetSyncStatus } from '@/lib/module4Access';
 
 interface FleetMapProps {
   incident: EmergencyIncident;
   ambulances: AmbulanceDoc[];
   selectedAmbulanceId: string;
   onSelectAmbulance: (ambulanceId: string) => void;
+  googleMapsApiKey?: string;
+  fleetSyncStatus?: FleetSyncStatus;
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
+interface BoundsFitterProps {
+  fitKey: string;
+  points: Array<{ lat: number; lng: number }>;
+}
+
+function FleetBoundsFitter({ fitKey, points }: BoundsFitterProps) {
+  const map = useMap();
+  const lastFittedKeyRef = useRef<string>('');
+
+  useEffect(() => {
+    if (!map || points.length === 0) return;
+    if (lastFittedKeyRef.current === fitKey) return;
+    lastFittedKeyRef.current = fitKey;
+
+    if (points.length === 1) {
+      map.setCenter(points[0]);
+      map.setZoom(14);
+      return;
+    }
+
+    if (typeof google !== 'undefined' && google.maps?.LatLngBounds) {
+      const bounds = new google.maps.LatLngBounds();
+      for (const pt of points) {
+        bounds.extend(pt);
+      }
+      map.fitBounds(bounds, { top: 44, right: 44, bottom: 44, left: 44 });
+    }
+  }, [map, fitKey, points]);
+
+  return null;
+}
+
+function FleetMapLoadingMonitor({
+  onAuthFailure,
+}: {
+  onAuthFailure: () => void;
+}) {
+  const status = useApiLoadingStatus();
+
+  useEffect(() => {
+    if (status === APILoadingStatus.AUTH_FAILURE) {
+      onAuthFailure();
+      window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+    }
+  }, [status, onAuthFailure]);
+
+  return null;
 }
 
 export function FleetMap({
@@ -31,64 +91,88 @@ export function FleetMap({
   ambulances,
   selectedAmbulanceId,
   onSelectAmbulance,
+  googleMapsApiKey = '',
+  fleetSyncStatus = 'connected',
 }: FleetMapProps) {
   const [copied, setCopied] = useState(false);
-  const mapContainerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const layerGroupRef = useRef<L.LayerGroup | null>(null);
-  const onSelectRef = useRef(onSelectAmbulance);
+  const [mapAuthFailed, setMapAuthFailed] = useState(false);
 
+  const initialApiKey =
+    googleMapsApiKey || process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || '';
+  const [fetchedApiKey, setFetchedApiKey] = useState<string>('');
+  const [apiKeyFetchDone, setApiKeyFetchDone] = useState<boolean>(
+    Boolean(initialApiKey)
+  );
+
+  // Dynamically resolve runtime Google Maps key from server if build-time env was empty
   useEffect(() => {
-    onSelectRef.current = onSelectAmbulance;
-  }, [onSelectAmbulance]);
-
-  // Mount Leaflet map once
-  useEffect(() => {
-    if (!mapContainerRef.current || mapRef.current) return;
-
-    const map = L.map(mapContainerRef.current, {
-      center: [incident.lat || 6.9271, incident.lng || 79.8612],
-      zoom: 12,
-      zoomControl: true,
-      attributionControl: false,
-    });
-
-    L.tileLayer(
-      'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
-      {
-        subdomains: 'abcd',
-        maxZoom: 19,
-      }
-    ).addTo(map);
-
-    const layerGroup = L.layerGroup().addTo(map);
-    mapRef.current = map;
-    layerGroupRef.current = layerGroup;
-
-    // Ensure tiles size properly inside flex/grid panels
-    const resizeTimer = window.setTimeout(() => {
-      map.invalidateSize();
-    }, 120);
-
+    if (initialApiKey) return;
+    let cancelled = false;
+    fetch('/api/maps-config', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : { apiKey: '' }))
+      .then((data: { apiKey?: string }) => {
+        if (!cancelled) {
+          setFetchedApiKey(
+            typeof data.apiKey === 'string' ? data.apiKey.trim() : ''
+          );
+          setApiKeyFetchDone(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setApiKeyFetchDone(true);
+        }
+      });
     return () => {
-      window.clearTimeout(resizeTimer);
-      map.remove();
-      mapRef.current = null;
-      layerGroupRef.current = null;
+      cancelled = true;
     };
-    // Intentionally mounted once per FleetMap lifecycle; coordinates update in the layer effect below.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [initialApiKey]);
+
+  const apiKey = initialApiKey || fetchedApiKey;
+  const loadingApiKey = !initialApiKey && !apiKeyFetchDone;
+
+  const onlineAmbulances = useMemo(
+    () =>
+      ambulances.filter(
+        (a) =>
+          (a.status === 'FREE' || isAmbulanceBusy(a.status)) &&
+          Number.isFinite(a.gps.lat) &&
+          Number.isFinite(a.gps.lng)
+      ),
+    [ambulances]
+  );
+
+  const markerDisplayCoords = useMemo(
+    () =>
+      spreadOverlappingCoords(
+        onlineAmbulances.map((a) => ({
+          id: a.ambulanceId,
+          lat: a.gps.lat,
+          lng: a.gps.lng,
+        }))
+      ),
+    [onlineAmbulances]
+  );
 
   // Determine the ambulance to connect with the dashed Apple Blue route line
-  const activeRouteUnit =
-    incident.status === 'DISPATCHED'
-      ? ambulances.find((a) => a.assignedEmergencyId === incident.id) ||
-        ambulances.find((a) => a.ambulanceId === selectedAmbulanceId) ||
+  const activeRouteUnit = useMemo(() => {
+    if (incident.status === 'DISPATCHED') {
+      return (
+        onlineAmbulances.find(
+          (a) =>
+            a.assignedEmergencyId === incident.id ||
+            a.activePatientId === incident.id
+        ) ||
+        onlineAmbulances.find((a) => a.ambulanceId === selectedAmbulanceId) ||
         null
-      : ambulances.find(
-          (a) => a.ambulanceId === selectedAmbulanceId && a.status === 'FREE'
-        ) || null;
+      );
+    }
+    return (
+      onlineAmbulances.find(
+        (a) => a.ambulanceId === selectedAmbulanceId && a.status === 'FREE'
+      ) || null
+    );
+  }, [incident.id, incident.status, onlineAmbulances, selectedAmbulanceId]);
 
   const routeDistanceKm = activeRouteUnit
     ? calculateHaversineKm(
@@ -99,185 +183,52 @@ export function FleetMap({
       )
     : null;
 
-  // Sync markers, tooltips, dashed route line, and viewport bounds
-  useEffect(() => {
-    const map = mapRef.current;
-    const group = layerGroupRef.current;
-    if (!map || !group) return;
+  const hasValidIncidentGps =
+    Number.isFinite(incident.lat) &&
+    Number.isFinite(incident.lng) &&
+    (incident.lat !== 0 || incident.lng !== 0);
 
-    group.clearLayers();
+  const incidentCenter = useMemo(
+    () => ({
+      lat: hasValidIncidentGps ? incident.lat : 6.9271,
+      lng: hasValidIncidentGps ? incident.lng : 79.8612,
+    }),
+    [hasValidIncidentGps, incident.lat, incident.lng]
+  );
 
-    const boundsPoints: L.LatLngExpression[] = [];
-    const hasValidIncidentGps =
-      Number.isFinite(incident.lat) &&
-      Number.isFinite(incident.lng) &&
-      (incident.lat !== 0 || incident.lng !== 0);
-
+  const boundsPoints = useMemo(() => {
+    const pts: Array<{ lat: number; lng: number }> = [];
     if (hasValidIncidentGps) {
-      boundsPoints.push([incident.lat, incident.lng]);
+      pts.push({ lat: incident.lat, lng: incident.lng });
     }
-
-    // 1. Dashed Apple Blue route polyline from selected/assigned ambulance to emergency pin
-    if (hasValidIncidentGps && activeRouteUnit) {
-      const polyline = L.polyline(
-        [
-          [activeRouteUnit.gps.lat, activeRouteUnit.gps.lng],
-          [incident.lat, incident.lng],
-        ],
-        {
-          color: '#0071E3',
-          weight: 3,
-          opacity: 0.9,
-          dashArray: '7, 7',
-        }
-      );
-      if (routeDistanceKm !== null) {
-        polyline.bindTooltip(
-          `${escapeHtml(activeRouteUnit.unitNumber)} · ${routeDistanceKm.toFixed(1)} km`,
-          { sticky: true, direction: 'top' }
-        );
-      }
-      polyline.addTo(group);
+    for (const unit of onlineAmbulances) {
+      pts.push({ lat: unit.gps.lat, lng: unit.gps.lng });
     }
-
-    // 2. Spread overlapping ambulance GPS coordinates slightly so every pin is clickable
-    const spreadCoords = spreadOverlappingCoords(
-      ambulances.map((u) => ({
-        id: u.ambulanceId,
-        lat: u.gps.lat,
-        lng: u.gps.lng,
-      }))
-    );
-
-    // 3. Render every live 1990 ambulance pin
-    for (const unit of ambulances) {
-      const displayCoord = spreadCoords.get(unit.ambulanceId) ?? unit.gps;
-      const { lat, lng } = displayCoord;
-      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-
-      boundsPoints.push([lat, lng]);
-
-      const isSelected = unit.ambulanceId === selectedAmbulanceId;
-      const isAssignedHere = unit.assignedEmergencyId === incident.id;
-      const safeUnit = escapeHtml(unit.unitNumber);
-
-      let markerHtml = '';
-      let tooltipText = safeUnit;
-
-      if (unit.status === 'FREE') {
-        markerHtml = `
-          <div class="relative flex items-center justify-center w-9 h-9">
-            ${
-              isSelected
-                ? '<span class="absolute inset-0 rounded-full bg-[#0071E3]/30 ring-2 ring-[#0071E3]"></span>'
-                : ''
-            }
-            <span class="relative flex items-center justify-center w-6 h-6 rounded-full ${
-              isSelected ? 'bg-[#0071E3]' : 'bg-emerald-500'
-            } text-white text-[9px] font-bold border-2 border-white shadow-md">
-              90
-            </span>
-          </div>
-        `;
-        tooltipText = isSelected ? `${safeUnit} · SELECTED` : `${safeUnit} · FREE`;
-      } else if (unit.status === 'ON_TRIP' || unit.status === 'IN_TRIP') {
-        markerHtml = `
-          <div class="relative flex items-center justify-center w-9 h-9">
-            ${
-              isAssignedHere
-                ? '<span class="absolute inset-0 rounded-full bg-[#0071E3]/25 animate-ping"></span>'
-                : ''
-            }
-            <span class="relative flex items-center justify-center w-6 h-6 rounded-full bg-[#0071E3] text-white text-[9px] font-bold border-2 border-white shadow-md">
-              90
-            </span>
-          </div>
-        `;
-        tooltipText = `${safeUnit} • En Route`;
-      } else {
-        markerHtml = `
-          <div class="relative flex items-center justify-center w-8 h-8">
-            <span class="relative flex items-center justify-center w-5 h-5 rounded-full bg-slate-400 text-white text-[8px] font-bold border-2 border-white shadow">
-              —
-            </span>
-          </div>
-        `;
-        tooltipText = `${safeUnit} · Offline`;
-      }
-
-      const icon = L.divIcon({
-        className: '!bg-transparent !border-0',
-        html: markerHtml,
-        iconSize: [36, 36],
-        iconAnchor: [18, 18],
-      });
-
-      const marker = L.marker([lat, lng], {
-        icon,
-        keyboard: unit.status === 'FREE',
-        zIndexOffset: isSelected ? 450 : isAssignedHere ? 350 : 200,
-        title: `${unit.unitNumber} (${unit.status})`,
-      });
-
-      marker.bindTooltip(tooltipText, {
-        direction: 'top',
-        offset: [0, -12],
-        permanent: isSelected || isAssignedHere,
-      });
-
-      if (unit.status === 'FREE') {
-        marker.on('click', () => {
-          onSelectRef.current(unit.ambulanceId);
-        });
-      }
-
-      marker.addTo(group);
+    if (pts.length === 0) {
+      pts.push(incidentCenter);
     }
+    return pts;
+  }, [hasValidIncidentGps, incident.lat, incident.lng, onlineAmbulances, incidentCenter]);
 
-    // 3. Emergency SOS Pin (pulsing red when CRITICAL)
-    if (hasValidIncidentGps) {
-      const isCritical = incident.status === 'CRITICAL';
-      const isResolved = incident.status === 'RESOLVED';
-      const dotClass = isCritical
-        ? 'bg-red-500'
-        : isResolved
-          ? 'bg-emerald-600'
-          : 'bg-[#0071E3]';
-      const pingClass = isCritical ? 'bg-red-500/50 animate-ping' : 'bg-[#0071E3]/25';
+  const fitKey = useMemo(() => {
+    const unitKey = onlineAmbulances
+      .map(
+        (u) =>
+          `${u.ambulanceId}:${u.gps.lat.toFixed(3)},${u.gps.lng.toFixed(3)}`
+      )
+      .join('|');
+    return `${incident.id}:${incident.lat.toFixed(4)},${incident.lng.toFixed(4)}:${unitKey}`;
+  }, [incident.id, incident.lat, incident.lng, onlineAmbulances]);
 
-      const emergencyIcon = L.divIcon({
-        className: '!bg-transparent !border-0',
-        html: `
-          <div class="relative flex items-center justify-center w-10 h-10">
-            <span class="absolute w-8 h-8 rounded-full ${pingClass}"></span>
-            <span class="relative flex items-center justify-center w-6 h-6 rounded-full ${dotClass} text-white text-[9px] font-extrabold border-2 border-white shadow-lg">
-              SOS
-            </span>
-          </div>
-        `,
-        iconSize: [40, 40],
-        iconAnchor: [20, 20],
-      });
-
-      const emergencyMarker = L.marker([incident.lat, incident.lng], {
-        icon: emergencyIcon,
-        zIndexOffset: 500,
-      });
-      emergencyMarker.bindTooltip(
-        `${escapeHtml(incident.driverName)} (${incident.status})`,
-        { direction: 'top', offset: [0, -14] }
-      );
-      emergencyMarker.addTo(group);
-    }
-
-    // 4. Fit bounds smoothly
-    if (boundsPoints.length === 1) {
-      map.setView(boundsPoints[0], 13, { animate: false });
-    } else if (boundsPoints.length > 1) {
-      const bounds = L.latLngBounds(boundsPoints);
-      map.fitBounds(bounds, { padding: [36, 36], maxZoom: 14, animate: false });
-    }
-  }, [incident, ambulances, selectedAmbulanceId, activeRouteUnit, routeDistanceKm]);
+  const routePath = useMemo(() => {
+    if (!hasValidIncidentGps || !activeRouteUnit) return [];
+    const targetCoord =
+      markerDisplayCoords.get(activeRouteUnit.ambulanceId) ?? activeRouteUnit.gps;
+    return [
+      { lat: incident.lat, lng: incident.lng },
+      { lat: targetCoord.lat, lng: targetCoord.lng },
+    ];
+  }, [hasValidIncidentGps, activeRouteUnit, markerDisplayCoords, incident.lat, incident.lng]);
 
   const coordText = `${incident.lat.toFixed(4)}° N, ${incident.lng.toFixed(4)}° E`;
   const directionsUrl = `https://www.google.com/maps/dir/?api=1&destination=${incident.lat},${incident.lng}`;
@@ -294,9 +245,9 @@ export function FleetMap({
     window.setTimeout(() => setCopied(false), 1800);
   };
 
-  const freeCount = ambulances.filter((a) => a.status === 'FREE').length;
-  const onTripCount = ambulances.filter(
-    (a) => a.status === 'ON_TRIP' || a.status === 'IN_TRIP'
+  const freeCount = onlineAmbulances.filter((a) => a.status === 'FREE').length;
+  const onTripCount = onlineAmbulances.filter((a) =>
+    isAmbulanceBusy(a.status)
   ).length;
 
   return (
@@ -341,37 +292,185 @@ export function FleetMap({
         </div>
       </div>
 
-      {/* Interactive Leaflet Multi-Pin Fleet Map */}
+      {/* Interactive Google Maps Live Fleet Map */}
       <div className="relative isolate overflow-hidden rounded-2xl border border-black/[0.06] bg-white/80 shadow-[0_4px_16px_rgba(0,0,0,0.03)]">
         <div
-          ref={mapContainerRef}
-          data-testid="fleet-leaflet-map"
+          data-testid="fleet-google-map"
           aria-label={`Live 1990 Fleet Map centered near ${coordText}`}
-          className="w-full h-60 sm:h-64"
-        />
+          className="relative w-full h-64 sm:h-72 bg-slate-100"
+        >
+          {loadingApiKey ? (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-2 text-xs text-[#6E6E73]">
+              <Loader2 className="h-5 w-5 animate-spin text-[#0071E3]" />
+              <span>Loading Google Maps…</span>
+            </div>
+          ) : !apiKey || mapAuthFailed ? (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-2 px-6 text-center">
+              <AlertTriangle className="h-5 w-5 text-amber-600" />
+              <p className="text-xs font-semibold text-[#1D1D1F]">
+                Google Maps preview unavailable
+              </p>
+              <p className="text-[11px] text-[#6E6E73] max-w-xs">
+                Use Open Directions above to view {coordText} directly in Google
+                Maps.
+              </p>
+            </div>
+          ) : (
+            <APIProvider apiKey={apiKey}>
+              <FleetMapLoadingMonitor
+                onAuthFailure={() => setMapAuthFailed(true)}
+              />
+              <GoogleMap
+                defaultCenter={incidentCenter}
+                defaultZoom={13}
+                mapId="DEMO_MAP_ID"
+                gestureHandling="greedy"
+                disableDefaultUI={false}
+                streetViewControl={false}
+                mapTypeControl={false}
+                fullscreenControl={false}
+                internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
+                className="w-full h-full"
+              >
+                <FleetBoundsFitter fitKey={fitKey} points={boundsPoints} />
 
-        {/* Glass Legend & Route Distance Footer */}
+                {/* Dashed route line from incident to selected/assigned ambulance */}
+                {routePath.length === 2 && (
+                  <Polyline
+                    path={routePath}
+                    strokeColor="#0071E3"
+                    strokeOpacity={0.85}
+                    strokeWeight={3}
+                  />
+                )}
+
+                {/* SOS Emergency Incident Pin */}
+                {hasValidIncidentGps && (
+                  <AdvancedMarker
+                    position={{ lat: incident.lat, lng: incident.lng }}
+                    title={`${incident.driverName} (${incident.status})`}
+                    zIndex={500}
+                  >
+                    <div className="relative flex items-center justify-center">
+                      {incident.status === 'CRITICAL' && (
+                        <span className="absolute h-10 w-10 rounded-full bg-red-500/30 animate-ping" />
+                      )}
+                      <div
+                        className={`relative h-8 w-8 rounded-full border-2 border-white shadow-lg flex items-center justify-center text-[10px] font-extrabold text-white ${
+                          incident.status === 'RESOLVED'
+                            ? 'bg-emerald-600'
+                            : incident.status === 'DISPATCHED'
+                              ? 'bg-[#0071E3]'
+                              : 'bg-red-600'
+                        }`}
+                      >
+                        SOS
+                      </div>
+                    </div>
+                  </AdvancedMarker>
+                )}
+
+                {/* Live Online 1990 Ambulance Markers */}
+                {onlineAmbulances.map((unit) => {
+                  const isFree = unit.status === 'FREE';
+                  const isSelected =
+                    isFree && unit.ambulanceId === selectedAmbulanceId;
+                  const isAssignedHere =
+                    incident.status === 'DISPATCHED' &&
+                    (unit.assignedEmergencyId === incident.id ||
+                      unit.activePatientId === incident.id);
+                  const pos = markerDisplayCoords.get(unit.ambulanceId) ?? {
+                    lat: unit.gps.lat,
+                    lng: unit.gps.lng,
+                  };
+                  const distKm = calculateHaversineKm(
+                    incident.lat,
+                    incident.lng,
+                    unit.gps.lat,
+                    unit.gps.lng
+                  );
+
+                  return (
+                    <AdvancedMarker
+                      key={unit.ambulanceId}
+                      position={pos}
+                      zIndex={
+                        isSelected || isAssignedHere ? 450 : isFree ? 320 : 200
+                      }
+                      title={`${unit.unitNumber} · ${unit.driverName} (${
+                        isFree ? `FREE · ${distKm.toFixed(1)} km` : 'IN TRIP'
+                      })`}
+                      onClick={() => {
+                        if (isFree) {
+                          onSelectAmbulance(unit.ambulanceId);
+                        }
+                      }}
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (isFree) {
+                            onSelectAmbulance(unit.ambulanceId);
+                          }
+                        }}
+                        aria-label={`Select ambulance ${unit.unitNumber}`}
+                        className={`group flex items-center gap-1 px-2 py-1 rounded-full border-2 border-white shadow-md text-[10px] font-bold font-mono tabular-nums transition-transform cursor-pointer whitespace-nowrap ${
+                          isSelected
+                            ? 'bg-[#0071E3] text-white scale-110 ring-4 ring-[#0071E3]/25'
+                            : isFree
+                              ? 'bg-emerald-600 hover:bg-emerald-700 text-white hover:scale-105'
+                              : isAssignedHere
+                                ? 'bg-[#0071E3] text-white'
+                                : 'bg-slate-700/90 text-white cursor-default'
+                        }`}
+                      >
+                        <Truck className="h-3 w-3 shrink-0" />
+                        <span>{unit.unitNumber}</span>
+                        {isSelected && (
+                          <span className="ml-0.5 text-[9px] font-sans font-semibold opacity-95">
+                            · {estimateFallbackEta(distKm)}
+                          </span>
+                        )}
+                      </button>
+                    </AdvancedMarker>
+                  );
+                })}
+              </GoogleMap>
+            </APIProvider>
+          )}
+        </div>
+
+        {/* Clean Unboxed Metadata Legend & Route Distance Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 bg-white/85 backdrop-blur-md border-t border-black/[0.06] text-xs">
-          <div className="flex flex-wrap items-center gap-3 tabular-nums">
-            <span className="inline-flex items-center gap-1.5 text-[#6E6E73]">
-              <span className="h-2 w-2 rounded-full bg-red-500" />
-              SOS
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[#6E6E73]">
-              <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              {freeCount} Free
-            </span>
-            <span className="inline-flex items-center gap-1.5 text-[#6E6E73]">
-              <span className="h-2 w-2 rounded-full bg-[#0071E3]" />
-              {onTripCount} On Trip
-            </span>
+          <div className="flex flex-wrap items-center gap-2 tabular-nums text-[#6E6E73]">
+            <span className="font-medium text-red-600">SOS</span>
+            <span aria-hidden="true">·</span>
+            {fleetSyncStatus === 'permission_denied' ? (
+              <span className="font-semibold text-amber-800">
+                Module 4 access blocked
+              </span>
+            ) : (
+              <>
+                <span className="font-medium text-emerald-700">
+                  {freeCount} Free
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-medium text-[#0071E3]">
+                  {onTripCount} On Trip
+                </span>
+              </>
+            )}
           </div>
 
           <div className="flex items-center gap-2 tabular-nums">
             {activeRouteUnit && routeDistanceKm !== null ? (
               <span className="font-medium text-[#0071E3]">
-                {activeRouteUnit.unitNumber} · {routeDistanceKm.toFixed(1)} km
+                {activeRouteUnit.unitNumber} · {routeDistanceKm.toFixed(1)} km ·{' '}
+                {estimateFallbackEta(routeDistanceKm)}
               </span>
+            ) : fleetSyncStatus === 'permission_denied' ? (
+              <span className="text-amber-800">Update Module 4 rules</span>
             ) : (
               <span className="text-[#6E6E73]">Click green pin to select</span>
             )}
