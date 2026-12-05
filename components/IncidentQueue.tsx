@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -30,7 +30,6 @@ interface IncidentQueueProps {
   onToggleSound: () => void;
   onResetFilters: () => void;
   onDeleteIncident: (id: string) => void;
-  onClearResolved: () => void;
   onOpenDispatchModal: (incident: EmergencyIncident) => void;
 }
 
@@ -94,11 +93,8 @@ export function IncidentQueue({
   onToggleSound,
   onResetFilters,
   onDeleteIncident,
-  onClearResolved,
   onOpenDispatchModal,
 }: IncidentQueueProps) {
-  const [confirmClear, setConfirmClear] = useState(false);
-
   return (
     <section
       aria-label="Incoming SOS Queue"
@@ -150,7 +146,6 @@ export function IncidentQueue({
               role="tab"
               aria-selected={active}
               onClick={() => {
-                setConfirmClear(false);
                 onFilterChange(tab.key);
               }}
               className={`h-8 px-2 text-xs font-medium rounded-full transition-all whitespace-nowrap flex items-center justify-center gap-1 cursor-pointer ${
@@ -171,48 +166,6 @@ export function IncidentQueue({
           );
         })}
       </div>
-
-      {/* Clear Completed Action Bar */}
-      {totalCounts.RESOLVED > 0 && (
-        <div className="flex items-center justify-between gap-2 px-1">
-          <span className="text-xs font-medium text-[#6E6E73] tabular-nums">
-            {totalCounts.RESOLVED} Completed
-          </span>
-          {confirmClear ? (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={busyAction}
-                onClick={() => {
-                  setConfirmClear(false);
-                  onClearResolved();
-                }}
-                className="h-7 px-3 inline-flex items-center gap-1 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-full transition-colors cursor-pointer"
-              >
-                <Trash2 className="h-3 w-3" />
-                Delete All
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmClear(false)}
-                className="h-7 px-2.5 text-xs font-medium text-[#6E6E73] hover:text-[#1D1D1F] bg-white/70 border border-black/5 rounded-full transition-colors cursor-pointer"
-              >
-                Cancel
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              disabled={busyAction}
-              onClick={() => setConfirmClear(true)}
-              className="h-7 px-3 inline-flex items-center gap-1.5 text-xs font-medium text-red-600 bg-white/70 hover:bg-red-500/10 disabled:opacity-50 border border-red-300/50 rounded-full transition-colors cursor-pointer"
-            >
-              <Trash2 className="h-3 w-3" />
-              Clear Resolved
-            </button>
-          )}
-        </div>
-      )}
 
       {/* Incident Feed */}
       <div className="flex flex-col gap-3">

@@ -25,7 +25,6 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
-  writeBatch,
 } from 'firebase/firestore';
 import {
   auth,
@@ -732,56 +731,21 @@ export function PulseShieldConsole({
       });
       showNotice('Deleted');
     } catch (error) {
-      logFirestoreError(
-        error,
-        OperationType.DELETE,
-        inc.sourceCollection === 'patients'
-          ? `patients/${incidentId}`
-          : `emergencies/${incidentId}`
-      );
-      setActionError('Unable to delete incident.');
-    } finally {
-      setBusyAction(false);
-    }
-  };
-
-  const handleClearResolved = async () => {
-    if (!user) return;
-    const resolved = incidents.filter(
-      (i) => i.status === 'RESOLVED' && isValidDocumentId(i.id)
-    );
-    if (resolved.length === 0) return;
-
-    setBusyAction(true);
-    setActionError(null);
-    try {
-      const erResolved = resolved.filter(
-        (i) => i.sourceCollection !== 'patients'
-      );
-      const m4Resolved = resolved.filter(
-        (i) => i.sourceCollection === 'patients'
-      );
-
-      for (let i = 0; i < erResolved.length; i += 400) {
-        const chunk = erResolved.slice(i, i + 400);
-        const batch = writeBatch(db);
-        for (const inc of chunk) {
-          batch.delete(doc(db, 'emergencies', inc.id));
-        }
-        await batch.commit();
+      const classified = classifyFirestoreSyncError(error);
+      if (classified.status === 'permission_denied') {
+        setActionError(
+          'Your Google account does not have permission to permanently delete this resolved record.'
+        );
+      } else {
+        logFirestoreError(
+          error,
+          OperationType.DELETE,
+          inc.sourceCollection === 'patients'
+            ? `patients/${incidentId}`
+            : `emergencies/${incidentId}`
+        );
+        setActionError('Unable to delete incident.');
       }
-      for (let i = 0; i < m4Resolved.length; i += 400) {
-        const chunk = m4Resolved.slice(i, i + 400);
-        const batch = writeBatch(dispatchDb);
-        for (const inc of chunk) {
-          batch.delete(doc(dispatchDb, 'patients', inc.id));
-        }
-        await batch.commit();
-      }
-      showNotice(`Cleared ${resolved.length}`);
-    } catch (error) {
-      logFirestoreError(error, OperationType.DELETE, 'emergencies');
-      setActionError('Unable to clear resolved incidents.');
     } finally {
       setBusyAction(false);
     }
@@ -1269,7 +1233,6 @@ export function PulseShieldConsole({
                       setSearchQuery('');
                     }}
                     onDeleteIncident={handleDeleteIncident}
-                    onClearResolved={handleClearResolved}
                     onOpenDispatchModal={(inc) =>
                       setDispatchModalState({ incidentId: inc.id })
                     }
