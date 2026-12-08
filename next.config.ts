@@ -20,6 +20,7 @@ export default function nextConfig(phase: string): NextConfig {
     },
     // Allow access to remote image placeholder.
     images: {
+      unoptimized: true,
       remotePatterns: [
         {
           protocol: 'https',
@@ -30,7 +31,20 @@ export default function nextConfig(phase: string): NextConfig {
       ],
     },
     output: 'standalone',
-    transpilePackages: ['motion'],
+    outputFileTracingExcludes: {
+      '*': [
+        '.next-dev/**',
+        'node_modules/@swc/core*/**',
+        'node_modules/@esbuild/**',
+        'node_modules/typescript/**',
+        'node_modules/eslint/**',
+        'node_modules/firebase-tools/**',
+        'node_modules/leaflet/**',
+        'node_modules/motion/**',
+        'node_modules/sharp/**',
+        'node_modules/@img/**',
+      ],
+    },
     webpack: (config, {dev}) => {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.

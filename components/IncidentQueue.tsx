@@ -1,7 +1,8 @@
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  Bot,
   CheckCircle2,
   Clock,
   MapPin,
@@ -14,6 +15,11 @@ import {
 } from 'lucide-react';
 import type { EmergencyIncident, EmergencyStatus, StatusFilter } from '@/lib/types';
 import { formatElapsed } from '@/lib/dispatch-logic';
+import {
+  computeAutoDispatchRemainingSec,
+  formatCountdownMmSs,
+  type AutoDispatchIncidentState,
+} from '@/lib/autoDispatch';
 
 interface IncidentQueueProps {
   incidents: EmergencyIncident[];
@@ -22,6 +28,8 @@ interface IncidentQueueProps {
   statusFilter: StatusFilter;
   searchQuery: string;
   soundEnabled: boolean;
+  autoDispatchEnabled?: boolean;
+  autoDispatchStates?: Record<string, AutoDispatchIncidentState>;
   busyAction: boolean;
   nowMs: number;
   onSelect: (id: string) => void;
@@ -30,6 +38,7 @@ interface IncidentQueueProps {
   onToggleSound: () => void;
   onResetFilters: () => void;
   onDeleteIncident: (id: string) => void;
+  onClearResolved: () => void;
   onOpenDispatchModal: (incident: EmergencyIncident) => void;
 }
 
@@ -85,6 +94,8 @@ export function IncidentQueue({
   statusFilter,
   searchQuery,
   soundEnabled,
+  autoDispatchEnabled = true,
+  autoDispatchStates = {},
   busyAction,
   nowMs,
   onSelect,
@@ -93,8 +104,11 @@ export function IncidentQueue({
   onToggleSound,
   onResetFilters,
   onDeleteIncident,
+  onClearResolved,
   onOpenDispatchModal,
 }: IncidentQueueProps) {
+  const [confirmClear, setConfirmClear] = useState(false);
+
   return (
     <section
       aria-label="Incoming SOS Queue"
@@ -166,6 +180,45 @@ export function IncidentQueue({
           );
         })}
       </div>
+
+      {totalCounts.RESOLVED > 0 && (
+        <div className="flex items-center justify-end gap-2">
+          {confirmClear ? (
+            <>
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => {
+                  setConfirmClear(false);
+                  onClearResolved();
+                }}
+                className="h-8 px-3.5 inline-flex items-center gap-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-50 rounded-full shadow-sm transition-colors cursor-pointer"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete All ({totalCounts.RESOLVED})
+              </button>
+              <button
+                type="button"
+                disabled={busyAction}
+                onClick={() => setConfirmClear(false)}
+                className="h-8 px-3 text-xs font-medium text-[#1D1D1F] bg-white/80 hover:bg-white border border-black/10 rounded-full transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={busyAction}
+              onClick={() => setConfirmClear(true)}
+              className="h-8 px-3.5 inline-flex items-center gap-1.5 text-xs font-medium text-red-600 bg-white/75 hover:bg-red-500/10 disabled:opacity-40 border border-red-300/60 rounded-full transition-colors cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clear Resolved ({totalCounts.RESOLVED})
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Incident Feed */}
       <div className="flex flex-col gap-3">
@@ -245,20 +298,94 @@ export function IncidentQueue({
                     </span>
                   </span>
                   {incident.status === 'CRITICAL' ? (
-                    <button
-                      type="button"
-                      disabled={busyAction}
-                      aria-label={`Dispatch ambulance for ${incident.driverName}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onSelect(incident.id);
-                        onOpenDispatchModal(incident);
-                      }}
-                      className="h-7 px-3 inline-flex items-center gap-1 text-xs font-semibold text-white bg-[#0071E3] hover:bg-[#0077ED] disabled:opacity-50 rounded-full shadow-sm shadow-blue-500/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Truck className="h-3 w-3" />
-                      Dispatch
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {(() => {
+                        const ad = autoDispatchStates[incident.id];
+                        if (!ad) return null;
+                        if (ad.phase === 'VERIFYING_IMAGE') {
+                          return (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-[#0071E3]/15 text-[#0071E3] animate-pulse whitespace-nowrap">
+                              <Bot className="h-3 w-3" />
+                              AI Checking…
+                            </span>
+                          );
+                        }
+                        if (ad.phase === 'WAITING_FOR_AMBULANCE') {
+                          return (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-900 border border-amber-400/50 animate-pulse whitespace-nowrap">
+                              <Bot className="h-3 w-3" />
+                              Waiting Unit
+                            </span>
+                          );
+                        }
+                        if (ad.phase === 'DISPATCHING') {
+                          return (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/20 text-emerald-800 whitespace-nowrap">
+                              <Bot className="h-3 w-3" />
+                              Auto-Dispatching…
+                            </span>
+                          );
+                        }
+                        if (ad.phase === 'HOLD_FOR_REVIEW') {
+                          return (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/15 text-amber-800 whitespace-nowrap">
+                              <Bot className="h-3 w-3" />
+                              AI Review
+                            </span>
+                          );
+                        }
+                        if (ad.phase === 'ERROR') {
+                          return (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-red-500/15 text-red-700 whitespace-nowrap">
+                              <Bot className="h-3 w-3" />
+                              AI Error
+                            </span>
+                          );
+                        }
+                        if (ad.phase === 'HUMAN_HANDLING') {
+                          return (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-medium bg-black/[0.06] text-[#6E6E73] whitespace-nowrap">
+                              Manual
+                            </span>
+                          );
+                        }
+                        if (ad.phase === 'COUNTING_DOWN' && autoDispatchEnabled) {
+                          const rem = computeAutoDispatchRemainingSec(
+                            ad.countdownStartMs,
+                            nowMs
+                          );
+                          const urgent = rem <= 30;
+                          return (
+                            <span
+                              title="Gemini AI auto-dispatch failsafe countdown"
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-semibold tabular-nums whitespace-nowrap ${
+                                urgent
+                                  ? 'bg-red-600 text-white'
+                                  : 'bg-white/85 text-[#1D1D1F] border border-black/10'
+                              }`}
+                            >
+                              <Bot className="h-3 w-3" />
+                              {formatCountdownMmSs(rem)}
+                            </span>
+                          );
+                        }
+                        return null;
+                      })()}
+                      <button
+                        type="button"
+                        disabled={busyAction}
+                        aria-label={`Dispatch ambulance for ${incident.driverName}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSelect(incident.id);
+                          onOpenDispatchModal(incident);
+                        }}
+                        className="h-7 px-3 inline-flex items-center gap-1 text-xs font-semibold text-white bg-[#0071E3] hover:bg-[#0077ED] disabled:opacity-50 rounded-full shadow-sm shadow-blue-500/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      >
+                        <Truck className="h-3 w-3" />
+                        Dispatch
+                      </button>
+                    </div>
                   ) : (
                     <div className="flex items-center gap-1.5 shrink-0">
                       {incident.driverStatus &&

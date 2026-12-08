@@ -117,6 +117,11 @@
           "type": "string",
           "format": "date-time",
           "description": "Optional server timestamp when ambulance dispatch was confirmed."
+        },
+        "resolvedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp when emergency was resolved."
         }
       },
       "required": [
@@ -338,6 +343,79 @@
         }
       },
       "required": ["email", "role", "createdAt"]
+    },
+    "PersonActivity": {
+      "title": "PersonActivity",
+      "description": "Saved person search & activity history record for Module 1.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "personName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Searchable person name."
+        },
+        "personNameLower": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Lowercase searchable person name index."
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Activity action label."
+        },
+        "activityType": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional activity category."
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Activity summary text."
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Optional extended activity notes."
+        },
+        "emergencyId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional linked emergency document ID."
+        },
+        "status": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional activity status label."
+        },
+        "gps": {
+          "type": "object",
+          "description": "Optional GPS coordinates { lat, lng }."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when activity was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Optional server timestamp of latest edit."
+        }
+      },
+      "required": ["userId", "action", "summary", "createdAt"]
     }
   },
   "firestore": {
@@ -364,6 +442,14 @@
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Authorized ER / 1990 dispatcher role roster."
+    },
+    "/users/{uid}/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/PersonActivity" },
+      "description": "Per-user saved activity history written by Module 1."
+    },
+    "/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/PersonActivity" },
+      "description": "Searchable saved person activity records written by Module 1."
     }
   }
 }

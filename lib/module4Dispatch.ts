@@ -170,16 +170,12 @@ export async function resolveIncidentAcrossModules(
     );
   }
 
-  // Sync patient status to COMPLETED in Module 4 database (best-effort for non-admin operators)
+  // Sync existing patient doc to COMPLETED in Module 4 database without creating phantom docs
   tasks.push(
-    setDoc(
-      doc(dispatchDb, 'patients', incident.id),
-      {
-        status: 'COMPLETED',
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true }
-    ).catch(() => undefined)
+    updateDoc(doc(dispatchDb, 'patients', incident.id), {
+      status: 'COMPLETED',
+      updatedAt: serverTimestamp(),
+    }).catch(() => undefined)
   );
 
   for (const unit of assignedUnits) {

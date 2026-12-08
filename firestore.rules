@@ -71,7 +71,7 @@ service cloud.firestore {
 
     function isValidEmergency(data) {
       return data.keys().hasAll(['driverId', 'driverName', 'snapshotBase64', 'gps', 'medicalProfile', 'triageBrief', 'timestamp', 'status', 'hospitalEta']) &&
-        data.keys().hasOnly(['driverId', 'driverName', 'snapshotBase64', 'gps', 'medicalProfile', 'triageBrief', 'timestamp', 'status', 'hospitalEta', 'assignedAmbulanceId', 'dispatchedAt']) &&
+        data.keys().hasOnly(['driverId', 'driverName', 'snapshotBase64', 'gps', 'medicalProfile', 'triageBrief', 'timestamp', 'status', 'hospitalEta', 'assignedAmbulanceId', 'dispatchedAt', 'resolvedAt']) &&
         isValidId(data.driverId) &&
         data.driverName is string && data.driverName.size() >= 1 && data.driverName.size() <= 100 &&
         data.snapshotBase64 is string && data.snapshotBase64.size() <= 200000 &&
@@ -83,7 +83,8 @@ service cloud.firestore {
         data.status in ['CRITICAL', 'DISPATCHED', 'RESOLVED'] &&
         (data.hospitalEta == null || (data.hospitalEta is string && data.hospitalEta.size() >= 1 && data.hospitalEta.size() <= 40)) &&
         (!('assignedAmbulanceId' in data) || data.assignedAmbulanceId == null || isValidId(data.assignedAmbulanceId)) &&
-        (!('dispatchedAt' in data) || data.dispatchedAt == null || data.dispatchedAt is timestamp);
+        (!('dispatchedAt' in data) || data.dispatchedAt == null || data.dispatchedAt is timestamp) &&
+        (!('resolvedAt' in data) || data.resolvedAt == null || data.resolvedAt is timestamp);
     }
 
     function isValidAssignedMission(mission) {
@@ -168,6 +169,26 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidActivity(data) {
+      return data.keys().hasAll(['userId', 'action', 'summary', 'createdAt']) &&
+        data.keys().hasOnly([
+          'userId', 'personName', 'personNameLower', 'action', 'activityType',
+          'summary', 'details', 'emergencyId', 'status', 'gps', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.userId) &&
+        (!('personName' in data) || (data.personName is string && data.personName.size() >= 1 && data.personName.size() <= 120)) &&
+        (!('personNameLower' in data) || (data.personNameLower is string && data.personNameLower.size() <= 120)) &&
+        data.action is string && data.action.size() >= 1 && data.action.size() <= 80 &&
+        (!('activityType' in data) || (data.activityType is string && data.activityType.size() <= 80)) &&
+        data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 1000 &&
+        (!('details' in data) || (data.details is string && data.details.size() <= 2000)) &&
+        (!('emergencyId' in data) || data.emergencyId == null || isValidId(data.emergencyId)) &&
+        (!('status' in data) || (data.status is string && data.status.size() <= 32)) &&
+        (!('gps' in data) || data.gps == null || isValidGps(data.gps)) &&
+        data.createdAt is timestamp &&
+        (!('updatedAt' in data) || data.updatedAt == null || data.updatedAt is timestamp);
+    }
+
     match /users/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if false;
@@ -175,6 +196,48 @@ service cloud.firestore {
       allow update: if isValidId(uid) && isOwner(uid) && isValidUserProfile(incoming()) &&
         incoming().diff(existing()).affectedKeys().hasOnly(['name', 'bloodType', 'allergies', 'conditions', 'emergencyContact', 'webhookUrl', 'updatedAt']);
       allow delete: if false;
+
+      match /activities/{activityId} {
+        allow get: if isValidId(uid) && isValidId(activityId) && (isOwner(uid) || isAdmin());
+        allow list: if isValidId(uid) && (isOwner(uid) || isAdmin());
+        allow create: if isValidId(uid) && isValidId(activityId) && (isOwner(uid) || isAdmin()) &&
+          isValidActivity(incoming()) &&
+          incoming().userId == uid &&
+          incoming().createdAt == request.time;
+        allow update: if isValidId(uid) && isValidId(activityId) && (isOwner(uid) || isAdmin()) &&
+          isValidActivity(incoming()) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'personName', 'personNameLower', 'action', 'activityType',
+            'summary', 'details', 'status', 'gps', 'updatedAt'
+          ]) &&
+          (!('updatedAt' in incoming().diff(existing()).affectedKeys()) || incoming().updatedAt == request.time);
+        allow delete: if isValidId(uid) && isValidId(activityId) && (isOwner(uid) || isAdmin());
+      }
+    }
+
+    match /activities/{activityId} {
+      allow get: if isValidId(activityId) && isVerifiedUser() &&
+        (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser() &&
+        (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(activityId) && isVerifiedUser() &&
+        isValidActivity(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if isValidId(activityId) && isVerifiedUser() &&
+        isValidActivity(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (existing().userId == request.auth.uid || isAdmin()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'personName', 'personNameLower', 'action', 'activityType',
+          'summary', 'details', 'status', 'gps', 'updatedAt'
+        ]) &&
+        (!('updatedAt' in incoming().diff(existing()).affectedKeys()) || incoming().updatedAt == request.time);
+      allow delete: if isValidId(activityId) && isVerifiedUser() &&
+        (existing().userId == request.auth.uid || isAdmin());
     }
 
     match /emergencies/{docId} {
@@ -192,13 +255,14 @@ service cloud.firestore {
         incoming().timestamp == existing().timestamp &&
         (
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'hospitalEta', 'assignedAmbulanceId', 'dispatchedAt']) &&
-            (!('dispatchedAt' in incoming().diff(existing()).affectedKeys()) || incoming().dispatchedAt == null || incoming().dispatchedAt == request.time)
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'hospitalEta', 'assignedAmbulanceId', 'dispatchedAt', 'resolvedAt']) &&
+            (!('dispatchedAt' in incoming().diff(existing()).affectedKeys()) || incoming().dispatchedAt == null || incoming().dispatchedAt == request.time) &&
+            (!('resolvedAt' in incoming().diff(existing()).affectedKeys()) || incoming().resolvedAt == null || incoming().resolvedAt == request.time)
           ) ||
-          (existing().driverId == request.auth.uid && existing().status != 'RESOLVED' && incoming().status == 'RESOLVED' && incoming().diff(existing()).affectedKeys().hasOnly(['status']))
+          (existing().driverId == request.auth.uid && existing().status != 'RESOLVED' && incoming().status == 'RESOLVED' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedAt']))
         );
       allow delete: if isValidId(docId) && isVerifiedUser() &&
-        existing().status == 'RESOLVED';
+        (existing().status == 'RESOLVED' || isAdmin());
     }
 
     match /ambulances/{ambulanceId} {

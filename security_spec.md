@@ -15,6 +15,7 @@
 4. **PII Isolation (`users/{uid}`)**: Only `isOwner(uid)` or `isAdmin()` may `get`; `list` and `delete` are denied.
 5. **Ambulances (`ambulances/{ambulanceId}`) & Hospitals (`hospitals/{hospitalId}`)**: Any verified operator can read, create, and update valid operational fields (`status`, `assignedEmergencyId`, `activePatientId`, `hasUnreadDispatch`, `assignedMission`, `gps`, `driverName`, `unitNumber`, `updatedAt` on ambulances; `traumaBaysAvailable`, `icuBedsAvailable`, `bloodBankStatus`, `updatedAt` on hospitals) with strict `request.time` and schema checks.
 6. **Audit Integrity (`dispatchLogs/{logId}`)**: Any verified operator may append immutable audit logs with `actorUid == request.auth.uid` referencing an existing `/emergencies/{emergencyId}` document; updates and deletes are permanently denied.
+7. **Module 1 Person Search & Saved Activities (`/users/{uid}/activities/{activityId}` and `/activities/{activityId}`)**: Strict schema validation (`isValidActivity`), immutable `userId` and `createdAt == request.time`, owner-or-admin scoped `get`/`list`/`update`/`delete` so users can save and search their person activity records without leaking other users' PII.
 
 ## 2. The "Dirty Dozen" Adversarial Payloads (All Must Return `PERMISSION_DENIED`)
 1. **Shadow Field Injection on Emergency Create**: Extra key `isAdmin: true` in `emergencies/{docId}` → blocked by `hasOnly`.

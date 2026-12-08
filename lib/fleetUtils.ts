@@ -495,7 +495,8 @@ export function normalizeModule4PatientDoc(
  */
 export function mergeIncidentsWithModule4Patients(
   emergencies: EmergencyIncident[],
-  patients: Module4PatientDoc[]
+  patients: Module4PatientDoc[],
+  hiddenResolvedIds?: ReadonlySet<string>
 ): EmergencyIncident[] {
   const patientById: Record<string, Module4PatientDoc> = {};
   for (const p of patients) {
@@ -555,6 +556,12 @@ export function mergeIncidentsWithModule4Patients(
       driverUpdatedAtMs: p.updatedAtMs,
       sourceCollection: 'patients',
     });
+  }
+
+  if (hiddenResolvedIds && hiddenResolvedIds.size > 0) {
+    return merged.filter(
+      (inc) => !(inc.status === 'RESOLVED' && hiddenResolvedIds.has(inc.id))
+    );
   }
 
   return merged;

@@ -275,6 +275,63 @@ test('mergeIncidentsWithModule4Patients syncs live driver progress and surfaces 
   assert.equal(getDriverProgressStepIndex(null), -1);
 });
 
+test('mergeIncidentsWithModule4Patients hides cleared RESOLVED records without hiding active incidents', () => {
+  const emergencies: EmergencyIncident[] = [
+    {
+      id: 'em_active',
+      driverId: 'u1',
+      driverName: 'Active Patient',
+      snapshotBase64: '',
+      lat: 6.92,
+      lng: 79.86,
+      bloodType: 'O+',
+      allergies: 'None',
+      conditions: 'None',
+      emergencyContact: '+94 71 000 0000',
+      triageBrief: 'Active trauma',
+      status: 'CRITICAL',
+      hospitalEta: null,
+      etaMinutes: 0,
+      timestampMs: 1732800000000,
+    },
+  ];
+
+  const m4Patients = [
+    // Leftover COMPLETED patient from a deleted emergency (zombie case)
+    normalizeModule4PatientDoc('em_deleted_zombie', {
+      patientId: 'em_deleted_zombie',
+      patientName: 'Cleared Patient',
+      status: 'COMPLETED',
+      assignedUnitId: '1990-A1',
+      lat: 6.92,
+      lng: 79.86,
+      updatedAt: 1732800050000,
+    }),
+    // Standalone COMPLETED patient that has NOT been cleared
+    normalizeModule4PatientDoc('pat_resolved_visible', {
+      patientId: 'pat_resolved_visible',
+      patientName: 'Still Visible Resolved',
+      status: 'COMPLETED',
+      lat: 6.93,
+      lng: 79.87,
+      updatedAt: 1732800060000,
+    }),
+  ];
+
+  // Even if em_active was previously in hiddenResolvedIds (e.g., reopened), CRITICAL stays visible
+  const hidden = new Set(['em_deleted_zombie', 'em_active']);
+  const merged = mergeIncidentsWithModule4Patients(
+    emergencies,
+    m4Patients,
+    hidden
+  );
+
+  assert.deepEqual(
+    merged.map((i) => i.id),
+    ['em_active', 'pat_resolved_visible']
+  );
+});
+
 test('isFakeSeededAmbulance and filterLiveAmbulances exclude fake seeded units while keeping real live drivers', () => {
   const fakeSeededA1 = normalizeAmbulanceDoc(
     '1990-A1',

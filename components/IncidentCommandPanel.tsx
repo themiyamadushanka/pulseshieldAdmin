@@ -2,14 +2,19 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
+  Bot,
   Camera,
   Check,
   CheckCircle2,
   Clock,
   Droplets,
+  Eye,
   FileText,
+  Hand,
   HeartPulse,
   Phone,
+  Play,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -35,12 +40,20 @@ import { recommendNearestAmbulance } from '@/lib/geminiAllocator';
 import { StatusPill } from './IncidentQueue';
 import { FleetMap } from './FleetMap';
 import type { FleetSyncStatus } from '@/lib/module4Access';
+import {
+  AUTO_DISPATCH_COUNTDOWN_SEC,
+  computeAutoDispatchRemainingSec,
+  formatCountdownMmSs,
+  type AutoDispatchIncidentState,
+} from '@/lib/autoDispatch';
 
 interface IncidentCommandPanelProps {
   incident: EmergencyIncident | null;
   ambulances: AmbulanceDoc[];
   hospitals: HospitalFacility[];
   erPrep: ErPrepChecklist;
+  autoDispatchEnabled?: boolean;
+  autoDispatchState?: AutoDispatchIncidentState | null;
   nowMs: number;
   busyAction: boolean;
   googleMapsApiKey?: string;
@@ -64,6 +77,9 @@ interface IncidentCommandPanelProps {
     field: keyof ErPrepChecklist,
     value: boolean
   ) => void;
+  onPauseAutoDispatch?: (incidentId: string) => void;
+  onResumeAutoDispatch?: (incidentId: string) => void;
+  onTriggerAiVerifyNow?: (incidentId: string) => void;
 }
 
 const ETA_PRESETS = ['4 mins', '6 mins', '8 mins', '12 mins'];
@@ -72,6 +88,8 @@ export function IncidentCommandPanel({
   incident,
   ambulances,
   erPrep,
+  autoDispatchEnabled = true,
+  autoDispatchState = null,
   nowMs,
   busyAction,
   googleMapsApiKey = '',
@@ -84,6 +102,9 @@ export function IncidentCommandPanel({
   onReopen,
   onDelete,
   onToggleChecklist,
+  onPauseAutoDispatch,
+  onResumeAutoDispatch,
+  onTriggerAiVerifyNow,
 }: IncidentCommandPanelProps) {
   const [aiState, setAiState] = useState<{
     key: string;
@@ -293,6 +314,279 @@ export function IncidentCommandPanel({
           </div>
         </div>
       </div>
+
+      {/* Gemini AI 120s Autonomous Failsafe Banner */}
+      {incident.status === 'CRITICAL' && autoDispatchState && (
+        <div
+          aria-label="Gemini AI Auto-Dispatch Failsafe"
+          className={`rounded-2xl p-3.5 border transition-all ${
+            autoDispatchState.phase === 'WAITING_FOR_AMBULANCE'
+              ? 'bg-amber-50/90 border-amber-300/80'
+              : autoDispatchState.phase === 'VERIFYING_IMAGE' ||
+                  autoDispatchState.phase === 'DISPATCHING'
+                ? 'bg-blue-50/90 border-blue-300/80'
+                : autoDispatchState.phase === 'HOLD_FOR_REVIEW'
+                  ? 'bg-amber-50/80 border-amber-300/70'
+                  : autoDispatchState.phase === 'ERROR'
+                    ? 'bg-red-50/85 border-red-300/70'
+                    : autoDispatchState.phase === 'HUMAN_HANDLING' ||
+                        !autoDispatchEnabled
+                      ? 'bg-white/65 border-black/[0.08]'
+                      : 'bg-gradient-to-r from-red-50/85 via-white/90 to-blue-50/75 border-red-200/80'
+          }`}
+        >
+          {autoDispatchState.phase === 'COUNTING_DOWN' && autoDispatchEnabled ? (
+            (() => {
+              const remainingSec = computeAutoDispatchRemainingSec(
+                autoDispatchState.countdownStartMs,
+                nowMs
+              );
+              const pct = Math.max(
+                0,
+                Math.min(
+                  100,
+                  Math.round(
+                    ((AUTO_DISPATCH_COUNTDOWN_SEC - remainingSec) /
+                      AUTO_DISPATCH_COUNTDOWN_SEC) *
+                      100
+                  )
+                )
+              );
+              const urgent = remainingSec <= 30;
+              return (
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`h-7 w-7 rounded-xl flex items-center justify-center shrink-0 ${
+                          urgent
+                            ? 'bg-red-600 text-white'
+                            : 'bg-[#0071E3] text-white'
+                        }`}
+                      >
+                        <Bot className="h-4 w-4" />
+                      </span>
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-[#1D1D1F] flex items-center gap-2 flex-wrap">
+                          <span>Gemini AI Auto-Dispatch Timer</span>
+                          <span
+                            data-testid="auto-dispatch-countdown"
+                            className={`px-2 py-0.5 rounded-full font-mono text-xs tabular-nums ${
+                              urgent
+                                ? 'bg-red-600 text-white'
+                                : 'bg-[#1D1D1F] text-white'
+                            }`}
+                          >
+                            {formatCountdownMmSs(remainingSec)}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#6E6E73]">
+                          If unattended at 00:00, Gemini AI inspects the snapshot
+                          image and auto-dispatches the nearest ambulance (or
+                          waits until one comes online).
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onTriggerAiVerifyNow && (
+                        <button
+                          type="button"
+                          disabled={busyAction}
+                          onClick={() => onTriggerAiVerifyNow(incident.id)}
+                          className="h-7 px-3 inline-flex items-center gap-1 text-[11px] font-semibold text-white bg-[#0071E3] hover:bg-[#0077ED] disabled:opacity-50 rounded-full transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <Eye className="h-3 w-3" />
+                          Run AI Check Now
+                        </button>
+                      )}
+                      {onPauseAutoDispatch && (
+                        <button
+                          type="button"
+                          onClick={() => onPauseAutoDispatch(incident.id)}
+                          className="h-7 px-3 inline-flex items-center gap-1 text-[11px] font-medium text-[#1D1D1F] bg-white/90 hover:bg-white border border-black/10 rounded-full transition-colors whitespace-nowrap cursor-pointer"
+                        >
+                          <Hand className="h-3 w-3" />
+                          Take Manual Control
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-black/[0.08] overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all duration-700 ${
+                        urgent ? 'bg-red-600' : 'bg-[#0071E3]'
+                      }`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })()
+          ) : autoDispatchState.phase === 'VERIFYING_IMAGE' ? (
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <Sparkles className="h-4 w-4 text-[#0071E3] animate-pulse shrink-0" />
+                <div>
+                  <div className="text-xs font-bold text-[#0071E3]">
+                    Gemini AI Inspecting Person Snapshot…
+                  </div>
+                  <p className="text-[11px] text-[#6E6E73]">
+                    Verifying injury/distress before autonomous ambulance
+                    allocation.
+                  </p>
+                </div>
+              </div>
+              {onPauseAutoDispatch && (
+                <button
+                  type="button"
+                  onClick={() => onPauseAutoDispatch(incident.id)}
+                  className="h-7 px-3 inline-flex items-center gap-1 text-[11px] font-medium text-[#1D1D1F] bg-white/90 hover:bg-white border border-black/10 rounded-full transition-colors shrink-0 cursor-pointer"
+                >
+                  <Hand className="h-3 w-3" />
+                  Stop AI
+                </button>
+              )}
+            </div>
+          ) : autoDispatchState.phase === 'DISPATCHING' ? (
+            <div className="flex items-center gap-2.5 text-xs font-bold text-[#0071E3]">
+              <Truck className="h-4 w-4 animate-bounce shrink-0" />
+              <span>
+                Gemini AI verified emergency — auto-dispatching{' '}
+                {autoDispatchState.dispatchedUnitNumber || 'nearest unit'}…
+              </span>
+            </div>
+          ) : autoDispatchState.phase === 'WAITING_FOR_AMBULANCE' ? (
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-600 text-white">
+                    <Bot className="h-3 w-3" />
+                    AI Verified · Waiting for Online Ambulance
+                  </span>
+                  {autoDispatchState.verification && (
+                    <span className="text-[11px] font-semibold text-amber-900">
+                      {autoDispatchState.verification.severity} (
+                      {autoDispatchState.verification.confidence}% confidence)
+                    </span>
+                  )}
+                </div>
+                {autoDispatchState.verification && (
+                  <p className="mt-1 text-xs text-amber-950">
+                    <span className="font-semibold">Gemini Vision:</span>{' '}
+                    {autoDispatchState.verification.visualFindings}
+                  </p>
+                )}
+                <p className="mt-0.5 text-[11px] text-amber-800">
+                  Standing by — will auto-dispatch immediately when any 1990
+                  unit comes online as FREE.
+                </p>
+              </div>
+              {onPauseAutoDispatch && (
+                <button
+                  type="button"
+                  onClick={() => onPauseAutoDispatch(incident.id)}
+                  className="h-7 px-3 inline-flex items-center gap-1 text-[11px] font-medium text-amber-950 bg-white hover:bg-amber-100 border border-amber-300 rounded-full transition-colors shrink-0 cursor-pointer"
+                >
+                  <Hand className="h-3 w-3" />
+                  Cancel Auto-Wait
+                </button>
+              )}
+            </div>
+          ) : autoDispatchState.phase === 'HOLD_FOR_REVIEW' ? (
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-amber-900">
+                  <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+                  <span>
+                    Gemini AI Held Auto-Dispatch for Human Confirmation
+                  </span>
+                </div>
+                {autoDispatchState.verification && (
+                  <p className="mt-1 text-xs text-amber-950">
+                    <span className="font-semibold">Gemini Vision:</span>{' '}
+                    {autoDispatchState.verification.visualFindings}
+                  </p>
+                )}
+              </div>
+              {onTriggerAiVerifyNow && (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => onTriggerAiVerifyNow(incident.id)}
+                  className="h-7 px-3 inline-flex items-center gap-1 text-[11px] font-semibold text-amber-950 bg-white hover:bg-amber-100 border border-amber-300 rounded-full transition-colors shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Re-check Image
+                </button>
+              )}
+            </div>
+          ) : autoDispatchState.phase === 'ERROR' ? (
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-red-700">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>Gemini AI Auto-Dispatch Error</span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-red-700/90 break-words">
+                  {autoDispatchState.errorMessage ||
+                    'Unable to complete Gemini image verification.'}
+                </p>
+              </div>
+              {onTriggerAiVerifyNow && (
+                <button
+                  type="button"
+                  disabled={busyAction}
+                  onClick={() => onTriggerAiVerifyNow(incident.id)}
+                  className="h-7 px-3 inline-flex items-center gap-1 text-[11px] font-semibold text-white bg-red-600 hover:bg-red-700 rounded-full transition-colors shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry AI Check
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-[#6E6E73]">
+                <Hand className="h-3.5 w-3.5 shrink-0" />
+                <span>
+                  {!autoDispatchEnabled
+                    ? 'Global AI Auto-Dispatch is turned off.'
+                    : 'Human dispatcher active — 120s AI auto-dispatch paused.'}
+                </span>
+              </div>
+              {autoDispatchEnabled && onResumeAutoDispatch && (
+                <button
+                  type="button"
+                  onClick={() => onResumeAutoDispatch(incident.id)}
+                  className="h-7 px-3 inline-flex items-center gap-1 text-[11px] font-semibold text-[#0071E3] bg-white hover:bg-blue-50 border border-blue-200 rounded-full transition-colors shrink-0 cursor-pointer"
+                >
+                  <Play className="h-3 w-3" />
+                  Resume 120s AI Timer
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {incident.status === 'DISPATCHED' &&
+        autoDispatchState?.phase === 'AUTO_DISPATCHED' &&
+        autoDispatchState.verification && (
+          <div className="rounded-2xl p-3 bg-emerald-50/85 border border-emerald-300/70 flex flex-col gap-1">
+            <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-800">
+              <Bot className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                Auto-Dispatched by Gemini AI (
+                {autoDispatchState.verification.confidence}% confidence)
+              </span>
+            </div>
+            <p className="text-[11px] text-emerald-900">
+              <span className="font-semibold">Snapshot Analysis:</span>{' '}
+              {autoDispatchState.verification.visualFindings}
+            </p>
+          </div>
+        )}
 
       {/* AI Smart Allocation & 1-Click Driver Allocation */}
       <div className="pt-4 border-t border-black/[0.06]">

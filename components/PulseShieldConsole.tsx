@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Ambulance,
+  Bot,
   CheckCircle2,
   LogIn,
   LogOut,
@@ -25,6 +26,7 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   auth,
@@ -73,6 +75,16 @@ import {
   classifyFirestoreSyncError,
   type FleetSyncStatus,
 } from '@/lib/module4Access';
+import {
+  computeAutoDispatchRemainingSec,
+  getInitialCountdownStartMs,
+  pickNextWaitingIncidentForAmbulance,
+  selectAutoDispatchTarget,
+  verifyIncidentImageWithGemini,
+  type AutoDispatchIncidentState,
+  type AutoDispatchTargetSelection,
+  type GeminiImageVerificationResult,
+} from '@/lib/autoDispatch';
 import { IncidentQueue } from './IncidentQueue';
 import { IncidentCommandPanel } from './IncidentCommandPanel';
 import { FleetView } from './FleetView';
@@ -89,11 +101,12 @@ const DEFAULT_ER_PREP: ErPrepChecklist = {
 };
 
 const HIDDEN_AMBULANCES_STORAGE_KEY = 'pulseshield_hidden_ambulances_v1';
+const HIDDEN_RESOLVED_STORAGE_KEY = 'pulseshield_hidden_resolved_v1';
 
-function loadHiddenAmbulanceIds(): string[] {
+function loadStoredIdList(storageKey: string): string[] {
   if (typeof window === 'undefined') return [];
   try {
-    const raw = window.localStorage.getItem(HIDDEN_AMBULANCES_STORAGE_KEY);
+    const raw = window.localStorage.getItem(storageKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed)
@@ -102,6 +115,23 @@ function loadHiddenAmbulanceIds(): string[] {
   } catch {
     return [];
   }
+}
+
+function saveStoredIdList(storageKey: string, ids: string[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(ids));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function loadHiddenAmbulanceIds(): string[] {
+  return loadStoredIdList(HIDDEN_AMBULANCES_STORAGE_KEY);
+}
+
+function loadHiddenResolvedIds(): string[] {
+  return loadStoredIdList(HIDDEN_RESOLVED_STORAGE_KEY);
 }
 
 function playAlertChime() {
@@ -159,6 +189,10 @@ export function PulseShieldConsole({
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [autoDispatchEnabled, setAutoDispatchEnabled] = useState(true);
+  const [autoDispatchStates, setAutoDispatchStates] = useState<
+    Record<string, AutoDispatchIncidentState>
+  >({});
   const [busyAction, setBusyAction] = useState(false);
   const [nowMs, setNowMs] = useState<number>(0);
 
@@ -176,6 +210,9 @@ export function PulseShieldConsole({
   const [hiddenAmbulanceIds, setHiddenAmbulanceIds] = useState<string[]>(() =>
     loadHiddenAmbulanceIds()
   );
+  const [hiddenResolvedIds, setHiddenResolvedIds] = useState<string[]>(() =>
+    loadHiddenResolvedIds()
+  );
   const [hospitals, setHospitals] = useState<HospitalFacility[]>([]);
   const [logs, setLogs] = useState<DispatchAuditLog[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
@@ -189,10 +226,27 @@ export function PulseShieldConsole({
 
   const prevCriticalIdsRef = useRef<Set<string>>(new Set());
   const initialEmergenciesLoadedRef = useRef(false);
+  const soundEnabledRef = useRef(soundEnabled);
+  const inFlightAutoIncidentsRef = useRef<Set<string>>(new Set());
+  const inFlightAutoAmbulancesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  const hiddenResolvedIdSet = useMemo(
+    () => new Set(hiddenResolvedIds),
+    [hiddenResolvedIds]
+  );
 
   const incidents = useMemo(
-    () => mergeIncidentsWithModule4Patients(rawEmergencies, module4Patients),
-    [rawEmergencies, module4Patients]
+    () =>
+      mergeIncidentsWithModule4Patients(
+        rawEmergencies,
+        module4Patients,
+        hiddenResolvedIdSet
+      ),
+    [rawEmergencies, module4Patients, hiddenResolvedIdSet]
   );
 
   const hiddenIdSet = useMemo(
@@ -204,6 +258,15 @@ export function PulseShieldConsole({
     () => filterLiveAmbulances(module4Ambulances, hiddenIdSet),
     [module4Ambulances, hiddenIdSet]
   );
+
+  const incidentsRef = useRef(incidents);
+  const ambulancesRef = useRef(ambulances);
+  const autoDispatchStatesRef = useRef(autoDispatchStates);
+  useEffect(() => {
+    incidentsRef.current = incidents;
+    ambulancesRef.current = ambulances;
+    autoDispatchStatesRef.current = autoDispatchStates;
+  }, [incidents, ambulances, autoDispatchStates]);
 
   // Client-only 1-second clock for live elapsed timers
   useEffect(() => {
@@ -234,6 +297,9 @@ export function PulseShieldConsole({
         setLogs([]);
         setSelectedId('');
         setErPrepMap({});
+        setAutoDispatchStates({});
+        inFlightAutoIncidentsRef.current.clear();
+        inFlightAutoAmbulancesRef.current.clear();
         prevCriticalIdsRef.current = new Set();
         initialEmergenciesLoadedRef.current = false;
       } else {
@@ -265,7 +331,7 @@ export function PulseShieldConsole({
               hasNewCritical = true;
             }
           });
-          if (hasNewCritical && soundEnabled) {
+          if (hasNewCritical && soundEnabledRef.current) {
             playAlertChime();
           }
         }
@@ -348,7 +414,7 @@ export function PulseShieldConsole({
       unsubHospitals();
       unsubLogs();
     };
-  }, [authReady, user, soundEnabled]);
+  }, [authReady, user]);
 
   // Real-time Module 4 live fleet & patient progress listeners (isolated so Retry only restarts Module 4)
   useEffect(() => {
@@ -464,6 +530,379 @@ export function PulseShieldConsole({
     [user]
   );
 
+  const markHumanInvolved = useCallback((incidentId: string) => {
+    setAutoDispatchStates((prev) => {
+      const curr = prev[incidentId];
+      if (curr?.phase === 'AUTO_DISPATCHED' || curr?.phase === 'DISPATCHING') {
+        return prev;
+      }
+      return {
+        ...prev,
+        [incidentId]: {
+          phase: 'HUMAN_HANDLING',
+          countdownStartMs: curr?.countdownStartMs ?? Date.now(),
+          verification: curr?.verification ?? null,
+          dispatchedUnitNumber: curr?.dispatchedUnitNumber ?? null,
+          dispatchedEta: curr?.dispatchedEta ?? null,
+          errorMessage: null,
+        },
+      };
+    });
+  }, []);
+
+  const resumeAutoDispatchForIncident = useCallback((incidentId: string) => {
+    setAutoDispatchStates((prev) => ({
+      ...prev,
+      [incidentId]: {
+        phase: 'COUNTING_DOWN',
+        countdownStartMs: Date.now(),
+        verification: prev[incidentId]?.verification ?? null,
+        dispatchedUnitNumber: null,
+        dispatchedEta: null,
+        errorMessage: null,
+      },
+    }));
+  }, []);
+
+  const executeAutoDispatchToUnit = useCallback(
+    async (
+      incident: EmergencyIncident,
+      target: AutoDispatchTargetSelection,
+      verification: GeminiImageVerificationResult | null
+    ) => {
+      if (!user) return;
+      if (
+        inFlightAutoIncidentsRef.current.has(incident.id) ||
+        inFlightAutoAmbulancesRef.current.has(target.ambulance.ambulanceId)
+      ) {
+        return;
+      }
+
+      const latestInc = incidentsRef.current.find((i) => i.id === incident.id);
+      if (!latestInc || !canTransitionStatus(latestInc.status, 'DISPATCHED')) {
+        return;
+      }
+
+      const latestState = autoDispatchStatesRef.current[incident.id];
+      if (latestState?.phase === 'HUMAN_HANDLING') {
+        return;
+      }
+
+      inFlightAutoIncidentsRef.current.add(incident.id);
+      inFlightAutoAmbulancesRef.current.add(target.ambulance.ambulanceId);
+
+      setAutoDispatchStates((prev) => ({
+        ...prev,
+        [incident.id]: {
+          phase: 'DISPATCHING',
+          countdownStartMs: prev[incident.id]?.countdownStartMs ?? Date.now(),
+          verification: verification ?? prev[incident.id]?.verification ?? null,
+          dispatchedUnitNumber: target.ambulance.unitNumber,
+          dispatchedEta: target.estimatedEta,
+          errorMessage: null,
+        },
+      }));
+
+      const formattedEta = formatAllocatedHospitalEta(
+        target.estimatedEta,
+        target.ambulance.unitNumber
+      );
+
+      try {
+        const outcome = await dispatchPatientToModule4(
+          latestInc,
+          target.ambulance,
+          formattedEta
+        );
+        const summary = `Gemini AI Auto-Dispatched ${target.ambulance.unitNumber} · ETA ${formattedEta}`;
+        await appendAuditLog(incident.id, 'AI_AUTO_DISPATCHED', summary);
+
+        setAutoDispatchStates((prev) => ({
+          ...prev,
+          [incident.id]: {
+            phase: 'AUTO_DISPATCHED',
+            countdownStartMs: prev[incident.id]?.countdownStartMs ?? Date.now(),
+            verification: verification ?? prev[incident.id]?.verification ?? null,
+            dispatchedUnitNumber: target.ambulance.unitNumber,
+            dispatchedEta: formattedEta,
+            errorMessage: null,
+          },
+        }));
+
+        if (soundEnabledRef.current) {
+          playAlertChime();
+        }
+
+        if (!outcome.ambulanceNotified) {
+          showNotice(
+            `AI Auto-Dispatched ${target.ambulance.unitNumber} (ER synced only)`
+          );
+          setActionError(
+            `AI updated ER, but Module 4 Driver App was NOT notified (${
+              outcome.module4Error || 'permission denied in Module 4 database'
+            }).`
+          );
+        } else {
+          showNotice(
+            `AI Auto-Dispatched ${target.ambulance.unitNumber} → ${latestInc.driverName}`
+          );
+        }
+      } catch (error) {
+        const msg =
+          error instanceof Error ? error.message : 'Auto-dispatch failed';
+        setAutoDispatchStates((prev) => ({
+          ...prev,
+          [incident.id]: {
+            phase: 'ERROR',
+            countdownStartMs: prev[incident.id]?.countdownStartMs ?? Date.now(),
+            verification: verification ?? prev[incident.id]?.verification ?? null,
+            dispatchedUnitNumber: null,
+            dispatchedEta: null,
+            errorMessage: msg,
+          },
+        }));
+        setActionError(`AI Auto-Dispatch failed for ${latestInc.driverName}: ${msg}`);
+      } finally {
+        inFlightAutoIncidentsRef.current.delete(incident.id);
+        inFlightAutoAmbulancesRef.current.delete(target.ambulance.ambulanceId);
+      }
+    },
+    [user, appendAuditLog, showNotice]
+  );
+
+  const runGeminiAutoDispatchCheck = useCallback(
+    async (incident: EmergencyIncident) => {
+      if (!user) return;
+      if (inFlightAutoIncidentsRef.current.has(incident.id)) return;
+
+      const latestInc = incidentsRef.current.find((i) => i.id === incident.id);
+      if (!latestInc || latestInc.status !== 'CRITICAL') return;
+
+      inFlightAutoIncidentsRef.current.add(incident.id);
+      setAutoDispatchStates((prev) => ({
+        ...prev,
+        [incident.id]: {
+          phase: 'VERIFYING_IMAGE',
+          countdownStartMs: prev[incident.id]?.countdownStartMs ?? Date.now(),
+          verification: prev[incident.id]?.verification ?? null,
+          dispatchedUnitNumber: null,
+          dispatchedEta: null,
+          errorMessage: null,
+        },
+      }));
+
+      let verification: GeminiImageVerificationResult;
+      try {
+        verification = await verifyIncidentImageWithGemini(
+          latestInc,
+          ambulancesRef.current
+        );
+      } catch (error) {
+        inFlightAutoIncidentsRef.current.delete(incident.id);
+        const msg =
+          error instanceof Error
+            ? error.message
+            : 'Gemini AI image verification failed';
+        setAutoDispatchStates((prev) => {
+          if (prev[incident.id]?.phase === 'HUMAN_HANDLING') return prev;
+          return {
+            ...prev,
+            [incident.id]: {
+              phase: 'ERROR',
+              countdownStartMs: prev[incident.id]?.countdownStartMs ?? Date.now(),
+              verification: null,
+              dispatchedUnitNumber: null,
+              dispatchedEta: null,
+              errorMessage: msg,
+            },
+          };
+        });
+        return;
+      }
+
+      // Release verification lock before deciding next phase or dispatching
+      inFlightAutoIncidentsRef.current.delete(incident.id);
+
+      // Abort silently if a human already took control, dispatched, or resolved while Gemini ran
+      const postInc = incidentsRef.current.find((i) => i.id === incident.id);
+      const postState = autoDispatchStatesRef.current[incident.id];
+      if (
+        !postInc ||
+        postInc.status !== 'CRITICAL' ||
+        postState?.phase === 'HUMAN_HANDLING'
+      ) {
+        return;
+      }
+
+      if (verification.recommendedAction === 'HOLD_FOR_REVIEW') {
+        setAutoDispatchStates((prev) => ({
+          ...prev,
+          [incident.id]: {
+            phase: 'HOLD_FOR_REVIEW',
+            countdownStartMs: prev[incident.id]?.countdownStartMs ?? Date.now(),
+            verification,
+            dispatchedUnitNumber: null,
+            dispatchedEta: null,
+            errorMessage: null,
+          },
+        }));
+        await appendAuditLog(
+          incident.id,
+          'AI_HOLD_REVIEW',
+          `Gemini AI held auto-dispatch: ${verification.visualFindings}`
+        );
+        showNotice(`Gemini AI held ${postInc.driverName} for human review`);
+        return;
+      }
+
+      const target = selectAutoDispatchTarget(
+        postInc,
+        ambulancesRef.current,
+        inFlightAutoAmbulancesRef.current,
+        verification.recommendedAmbulanceId,
+        verification.estimatedEta
+      );
+
+      if (target) {
+        await executeAutoDispatchToUnit(postInc, target, verification);
+      } else {
+        setAutoDispatchStates((prev) => ({
+          ...prev,
+          [incident.id]: {
+            phase: 'WAITING_FOR_AMBULANCE',
+            countdownStartMs: prev[incident.id]?.countdownStartMs ?? Date.now(),
+            verification,
+            dispatchedUnitNumber: null,
+            dispatchedEta: null,
+            errorMessage: null,
+          },
+        }));
+        await appendAuditLog(
+          incident.id,
+          'AI_VERIFIED_WAITING',
+          `Gemini AI verified ${postInc.driverName} — waiting for online 1990 unit`
+        );
+        showNotice(
+          `AI Verified ${postInc.driverName} — Waiting for online ambulance`
+        );
+      }
+    },
+    [user, appendAuditLog, executeAutoDispatchToUnit, showNotice]
+  );
+
+  // Reconcile auto-dispatch state map whenever incidents arrive, resolve, or are removed
+  useEffect(() => {
+    if (!user) return;
+    const timerId = window.setTimeout(() => {
+      const now = Date.now();
+      setAutoDispatchStates((prev) => {
+        let changed = false;
+        const next: Record<string, AutoDispatchIncidentState> = { ...prev };
+        const currentIds = new Set(incidents.map((i) => i.id));
+
+        for (const existingId of Object.keys(next)) {
+          if (!currentIds.has(existingId)) {
+            delete next[existingId];
+            changed = true;
+          }
+        }
+
+        for (const inc of incidents) {
+          if (inc.status === 'CRITICAL') {
+            if (!next[inc.id]) {
+              next[inc.id] = {
+                phase: 'COUNTING_DOWN',
+                countdownStartMs: getInitialCountdownStartMs(
+                  inc.timestampMs,
+                  now
+                ),
+                verification: null,
+                dispatchedUnitNumber: null,
+                dispatchedEta: null,
+                errorMessage: null,
+              };
+              changed = true;
+            }
+          } else if (inc.status === 'RESOLVED') {
+            if (next[inc.id] && next[inc.id].phase !== 'AUTO_DISPATCHED') {
+              delete next[inc.id];
+              changed = true;
+            }
+          }
+        }
+
+        return changed ? next : prev;
+      });
+    }, 0);
+    return () => window.clearTimeout(timerId);
+  }, [incidents, user]);
+
+  // 1-second watchdog: triggers Gemini image verification when any CRITICAL countdown hits 00:00
+  useEffect(() => {
+    if (!user || !autoDispatchEnabled) return;
+
+    const intervalId = window.setInterval(() => {
+      const now = Date.now();
+      const currentIncidents = incidentsRef.current;
+      const currentStates = autoDispatchStatesRef.current;
+
+      for (const inc of currentIncidents) {
+        if (inc.status !== 'CRITICAL') continue;
+        const st = currentStates[inc.id];
+        if (!st || st.phase !== 'COUNTING_DOWN') continue;
+        if (inFlightAutoIncidentsRef.current.has(inc.id)) continue;
+
+        const remaining = computeAutoDispatchRemainingSec(
+          st.countdownStartMs,
+          now
+        );
+        if (remaining <= 0) {
+          void runGeminiAutoDispatchCheck(inc);
+        }
+      }
+    }, 1000);
+
+    return () => window.clearInterval(intervalId);
+  }, [autoDispatchEnabled, user, runGeminiAutoDispatchCheck]);
+
+  // Live ambulance watcher: as soon as any FREE ambulance comes online, auto-dispatch waiting AI-verified emergencies
+  useEffect(() => {
+    if (!user || !autoDispatchEnabled) return;
+
+    const timerId = window.setTimeout(() => {
+      const match = pickNextWaitingIncidentForAmbulance(
+        incidentsRef.current,
+        autoDispatchStatesRef.current,
+        ambulancesRef.current,
+        inFlightAutoIncidentsRef.current,
+        inFlightAutoAmbulancesRef.current
+      );
+      if (!match) return;
+
+      const verification =
+        autoDispatchStatesRef.current[match.incident.id]?.verification ?? null;
+      void executeAutoDispatchToUnit(match.incident, match.target, verification);
+    }, 0);
+
+    return () => window.clearTimeout(timerId);
+  }, [
+    ambulances,
+    incidents,
+    autoDispatchStates,
+    autoDispatchEnabled,
+    user,
+    executeAutoDispatchToUnit,
+  ]);
+
+  const handleTriggerAiVerifyNow = useCallback(
+    (incidentId: string) => {
+      const inc = incidentsRef.current.find((i) => i.id === incidentId);
+      if (!inc || inc.status !== 'CRITICAL') return;
+      void runGeminiAutoDispatchCheck(inc);
+    },
+    [runGeminiAutoDispatchCheck]
+  );
+
   /**
    * 1-Click Atomic Allocation (also used by Quick Allocate button):
    * Syncs Module 4 database and updates Module 2 ER state.
@@ -476,6 +915,7 @@ export function PulseShieldConsole({
     if (!user) return;
     const inc = incidents.find((i) => i.id === incidentId);
     if (!inc || !canTransitionStatus(inc.status, 'DISPATCHED')) return;
+    markHumanInvolved(incidentId);
 
     const formattedEta = formatAllocatedHospitalEta(
       estimatedEta,
@@ -558,6 +998,7 @@ export function PulseShieldConsole({
     if (!user) return;
     const inc = incidents.find((i) => i.id === incidentId);
     if (!inc || !canTransitionStatus(inc.status, 'DISPATCHED')) return;
+    markHumanInvolved(incidentId);
 
     const cleanEta = formatHospitalEta(hospitalEta);
     setBusyAction(true);
@@ -694,6 +1135,13 @@ export function PulseShieldConsole({
           hospitalEta: null,
         });
       }
+      setHiddenResolvedIds((prev) => {
+        if (!prev.includes(incidentId)) return prev;
+        const next = prev.filter((id) => id !== incidentId);
+        saveStoredIdList(HIDDEN_RESOLVED_STORAGE_KEY, next);
+        return next;
+      });
+      markHumanInvolved(incidentId);
       await appendAuditLog(incidentId, 'REOPENED', `${inc.driverName} reopened`);
       showNotice('Reopened');
     } catch (error) {
@@ -710,6 +1158,15 @@ export function PulseShieldConsole({
     }
   };
 
+  const rememberClearedResolvedIds = useCallback((ids: string[]) => {
+    if (ids.length === 0) return;
+    setHiddenResolvedIds((prev) => {
+      const merged = Array.from(new Set([...prev, ...ids])).slice(-500);
+      saveStoredIdList(HIDDEN_RESOLVED_STORAGE_KEY, merged);
+      return merged;
+    });
+  }, []);
+
   const handleDeleteIncident = async (incidentId: string) => {
     if (!user || !isValidDocumentId(incidentId)) return;
     const inc = incidents.find((i) => i.id === incidentId);
@@ -718,18 +1175,36 @@ export function PulseShieldConsole({
     setBusyAction(true);
     setActionError(null);
     try {
+      let deletedFromFirestore = false;
       if (inc.sourceCollection === 'patients') {
-        await deleteDoc(doc(dispatchDb, 'patients', incidentId));
+        try {
+          await deleteDoc(doc(dispatchDb, 'patients', incidentId));
+          deletedFromFirestore = true;
+        } catch (m4Err) {
+          const classified = classifyFirestoreSyncError(m4Err);
+          if (classified.status !== 'permission_denied') {
+            throw m4Err;
+          }
+          // Non-admin operators cannot delete Module 4 driver DB patient history;
+          // hide the completed record locally so it never reappears.
+        }
       } else {
         await deleteDoc(doc(db, 'emergencies', incidentId));
+        deletedFromFirestore = true;
+        // Best-effort cleanup of matching Module 4 patient doc so it never resurrects as a zombie
+        await deleteDoc(doc(dispatchDb, 'patients', incidentId)).catch(
+          () => undefined
+        );
       }
+
+      rememberClearedResolvedIds([incidentId]);
       setErPrepMap((prev) => {
         if (!(incidentId in prev)) return prev;
         const next = { ...prev };
         delete next[incidentId];
         return next;
       });
-      showNotice('Deleted');
+      showNotice(deletedFromFirestore ? 'Deleted' : 'Removed from queue');
     } catch (error) {
       const classified = classifyFirestoreSyncError(error);
       if (classified.status === 'permission_denied') {
@@ -751,11 +1226,100 @@ export function PulseShieldConsole({
     }
   };
 
+  const handleClearResolved = async () => {
+    if (!user) return;
+    const resolvedIncidents = incidents.filter(
+      (i) => i.status === 'RESOLVED' && isValidDocumentId(i.id)
+    );
+    if (resolvedIncidents.length === 0) return;
+
+    const erResolved = resolvedIncidents.filter(
+      (i) => i.sourceCollection !== 'patients'
+    );
+    const standaloneResolved = resolvedIncidents.filter(
+      (i) => i.sourceCollection === 'patients'
+    );
+
+    setBusyAction(true);
+    setActionError(null);
+    const clearedIds: string[] = [];
+    let failedErCount = 0;
+
+    try {
+      // 1. Permanently delete ER emergencies in batches of 400 with per-doc fallback
+      for (let i = 0; i < erResolved.length; i += 400) {
+        const chunk = erResolved.slice(i, i + 400);
+        try {
+          const batch = writeBatch(db);
+          for (const item of chunk) {
+            batch.delete(doc(db, 'emergencies', item.id));
+          }
+          await batch.commit();
+          for (const item of chunk) {
+            clearedIds.push(item.id);
+          }
+        } catch {
+          for (const item of chunk) {
+            try {
+              await deleteDoc(doc(db, 'emergencies', item.id));
+              clearedIds.push(item.id);
+            } catch {
+              failedErCount += 1;
+            }
+          }
+        }
+      }
+
+      // 2. Best-effort cleanup of matching & standalone Module 4 completed patient docs
+      const m4Targets = [
+        ...clearedIds,
+        ...standaloneResolved.map((item) => item.id),
+      ];
+      await Promise.all(
+        m4Targets.map((id) =>
+          deleteDoc(doc(dispatchDb, 'patients', id)).catch(() => undefined)
+        )
+      );
+
+      for (const item of standaloneResolved) {
+        clearedIds.push(item.id);
+      }
+
+      if (clearedIds.length > 0) {
+        rememberClearedResolvedIds(clearedIds);
+        setErPrepMap((prev) => {
+          const next = { ...prev };
+          let changed = false;
+          for (const id of clearedIds) {
+            if (id in next) {
+              delete next[id];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      if (failedErCount > 0) {
+        setActionError(
+          clearedIds.length > 0
+            ? `Cleared ${clearedIds.length} resolved record(s), but ${failedErCount} could not be deleted due to permissions.`
+            : 'Your Google account does not have permission to permanently delete resolved emergencies.'
+        );
+      } else if (clearedIds.length > 0) {
+        showNotice(`Cleared ${clearedIds.length} resolved`);
+      }
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
   const handleToggleChecklist = (
     incidentId: string,
     field: keyof ErPrepChecklist,
     value: boolean
   ) => {
+    markHumanInvolved(incidentId);
     setErPrepMap((prev) => ({
       ...prev,
       [incidentId]: {
@@ -1041,7 +1605,31 @@ export function PulseShieldConsole({
                 })}
               </nav>
 
-              <div className="flex items-center gap-2.5 shrink-0">
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autoDispatchEnabled}
+                  onClick={() => setAutoDispatchEnabled((v) => !v)}
+                  title={
+                    autoDispatchEnabled
+                      ? 'Gemini AI 120s auto-dispatch failsafe is armed'
+                      : 'Gemini AI auto-dispatch failsafe is paused'
+                  }
+                  className={`h-9 px-3.5 inline-flex items-center gap-1.5 text-xs font-semibold rounded-full border transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                    autoDispatchEnabled
+                      ? 'bg-[#0071E3]/10 text-[#0071E3] border-[#0071E3]/30 hover:bg-[#0071E3]/15'
+                      : 'bg-white/75 text-[#6E6E73] border-black/10 hover:bg-white'
+                  }`}
+                >
+                  <Bot className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">AI Auto-Dispatch</span>
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      autoDispatchEnabled ? 'bg-emerald-500' : 'bg-[#6E6E73]/40'
+                    }`}
+                  />
+                </button>
                 <button
                   type="button"
                   onClick={handleSignOut}
@@ -1222,6 +1810,8 @@ export function PulseShieldConsole({
                     statusFilter={statusFilter}
                     searchQuery={searchQuery}
                     soundEnabled={soundEnabled}
+                    autoDispatchEnabled={autoDispatchEnabled}
+                    autoDispatchStates={autoDispatchStates}
                     busyAction={busyAction}
                     nowMs={nowMs}
                     onSelect={setSelectedId}
@@ -1233,9 +1823,11 @@ export function PulseShieldConsole({
                       setSearchQuery('');
                     }}
                     onDeleteIncident={handleDeleteIncident}
-                    onOpenDispatchModal={(inc) =>
-                      setDispatchModalState({ incidentId: inc.id })
-                    }
+                    onClearResolved={handleClearResolved}
+                    onOpenDispatchModal={(inc) => {
+                      markHumanInvolved(inc.id);
+                      setDispatchModalState({ incidentId: inc.id });
+                    }}
                   />
                 </div>
                 <div className="lg:col-span-7 xl:col-span-8 min-w-0">
@@ -1248,23 +1840,33 @@ export function PulseShieldConsole({
                         ? erPrepMap[selectedIncident.id] ?? DEFAULT_ER_PREP
                         : DEFAULT_ER_PREP
                     }
+                    autoDispatchEnabled={autoDispatchEnabled}
+                    autoDispatchState={
+                      selectedIncident
+                        ? autoDispatchStates[selectedIncident.id] ?? null
+                        : null
+                    }
                     nowMs={nowMs}
                     busyAction={busyAction}
                     googleMapsApiKey={googleMapsApiKey}
                     fleetSyncStatus={fleetSyncStatus}
                     onAllocateToDriver={handleAllocateToDriver}
-                    onOpenDispatchModal={(inc, initialAmbulanceId) =>
+                    onOpenDispatchModal={(inc, initialAmbulanceId) => {
+                      markHumanInvolved(inc.id);
                       setDispatchModalState({
                         incidentId: inc.id,
                         initialAmbulanceId,
-                      })
-                    }
+                      });
+                    }}
                     onManualDispatch={handleManualDispatch}
                     onUpdateEta={handleUpdateEta}
                     onResolve={handleResolve}
                     onReopen={handleReopen}
                     onDelete={handleDeleteIncident}
                     onToggleChecklist={handleToggleChecklist}
+                    onPauseAutoDispatch={markHumanInvolved}
+                    onResumeAutoDispatch={resumeAutoDispatchForIncident}
+                    onTriggerAiVerifyNow={handleTriggerAiVerifyNow}
                   />
                 </div>
               </div>
