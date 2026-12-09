@@ -49,7 +49,6 @@ import type {
   ConsoleTab,
   DispatchAuditLog,
   EmergencyIncident,
-  ErPrepChecklist,
   HospitalFacility,
   Module4PatientDoc,
   StatusFilter,
@@ -89,16 +88,8 @@ import { IncidentQueue } from './IncidentQueue';
 import { IncidentCommandPanel } from './IncidentCommandPanel';
 import { FleetView } from './FleetView';
 import { Module4AccessAlert } from './Module4AccessAlert';
-import { HospitalsView } from './HospitalsView';
 import { DispatchLogView } from './DispatchLogView';
 import { DispatchAllocationModal } from './DispatchAllocationModal';
-
-const DEFAULT_ER_PREP: ErPrepChecklist = {
-  erBayReserved: false,
-  bloodCrossMatch: false,
-  surgeryStandby: false,
-  iceNotified: false,
-};
 
 const HIDDEN_AMBULANCES_STORAGE_KEY = 'pulseshield_hidden_ambulances_v1';
 const HIDDEN_RESOLVED_STORAGE_KEY = 'pulseshield_hidden_resolved_v1';
@@ -220,9 +211,6 @@ export function PulseShieldConsole({
     incidentId: string;
     initialAmbulanceId?: string;
   } | null>(null);
-  const [erPrepMap, setErPrepMap] = useState<Record<string, ErPrepChecklist>>(
-    {}
-  );
 
   const prevCriticalIdsRef = useRef<Set<string>>(new Set());
   const initialEmergenciesLoadedRef = useRef(false);
@@ -296,7 +284,6 @@ export function PulseShieldConsole({
         setHospitals([]);
         setLogs([]);
         setSelectedId('');
-        setErPrepMap({});
         setAutoDispatchStates({});
         inFlightAutoIncidentsRef.current.clear();
         inFlightAutoAmbulancesRef.current.clear();
@@ -1198,12 +1185,6 @@ export function PulseShieldConsole({
       }
 
       rememberClearedResolvedIds([incidentId]);
-      setErPrepMap((prev) => {
-        if (!(incidentId in prev)) return prev;
-        const next = { ...prev };
-        delete next[incidentId];
-        return next;
-      });
       showNotice(deletedFromFirestore ? 'Deleted' : 'Removed from queue');
     } catch (error) {
       const classified = classifyFirestoreSyncError(error);
@@ -1287,17 +1268,6 @@ export function PulseShieldConsole({
 
       if (clearedIds.length > 0) {
         rememberClearedResolvedIds(clearedIds);
-        setErPrepMap((prev) => {
-          const next = { ...prev };
-          let changed = false;
-          for (const id of clearedIds) {
-            if (id in next) {
-              delete next[id];
-              changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
       }
 
       if (failedErCount > 0) {
@@ -1312,21 +1282,6 @@ export function PulseShieldConsole({
     } finally {
       setBusyAction(false);
     }
-  };
-
-  const handleToggleChecklist = (
-    incidentId: string,
-    field: keyof ErPrepChecklist,
-    value: boolean
-  ) => {
-    markHumanInvolved(incidentId);
-    setErPrepMap((prev) => ({
-      ...prev,
-      [incidentId]: {
-        ...(prev[incidentId] ?? DEFAULT_ER_PREP),
-        [field]: value,
-      },
-    }));
   };
 
   const handleUpdateAmbulanceStatus = async (
@@ -1423,45 +1378,6 @@ export function PulseShieldConsole({
     showNotice('Restored hidden units');
   }, [showNotice]);
 
-  const handleAdjustTraumaBay = async (hospitalId: string, delta: number) => {
-    if (!user) return;
-    const hosp = hospitals.find((h) => h.id === hospitalId);
-    if (!hosp) return;
-    const nextAvail = Math.max(
-      0,
-      Math.min(hosp.traumaBaysTotal, hosp.traumaBaysAvailable + delta)
-    );
-    if (nextAvail === hosp.traumaBaysAvailable) return;
-
-    setActionError(null);
-    try {
-      await updateDoc(doc(db, 'hospitals', hospitalId), {
-        traumaBaysAvailable: nextAvail,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      logFirestoreError(error, OperationType.UPDATE, `hospitals/${hospitalId}`);
-      setActionError(`Unable to update trauma bays for ${hosp.name}.`);
-    }
-  };
-
-  const handleCycleBloodBank = async (
-    hospitalId: string,
-    nextStatus: BloodBankStatus
-  ) => {
-    if (!user) return;
-    setActionError(null);
-    try {
-      await updateDoc(doc(db, 'hospitals', hospitalId), {
-        bloodBankStatus: nextStatus,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (error) {
-      logFirestoreError(error, OperationType.UPDATE, `hospitals/${hospitalId}`);
-      setActionError('Unable to update blood bank status.');
-    }
-  };
-
   const totalCounts = useMemo<Record<StatusFilter, number>>(
     () => ({
       all: incidents.length,
@@ -1491,7 +1407,6 @@ export function PulseShieldConsole({
   const navItems: { id: ConsoleTab; label: string }[] = [
     { id: 'queue', label: 'Live Queue' },
     { id: 'fleet', label: '1990 Fleet' },
-    { id: 'hospitals', label: 'Trauma Bays' },
     { id: 'logs', label: 'Dispatch Log' },
   ];
 
@@ -1650,7 +1565,7 @@ export function PulseShieldConsole({
             <div
               role="navigation"
               aria-label="Mobile Console Tabs"
-              className="md:hidden grid grid-cols-4 gap-1 p-1 bg-white/75 backdrop-blur-xl border border-white/80 rounded-full shadow-[0_4px_16px_rgba(0,0,0,0.03)]"
+              className="md:hidden grid grid-cols-3 gap-1 p-1 bg-white/75 backdrop-blur-xl border border-white/80 rounded-full shadow-[0_4px_16px_rgba(0,0,0,0.03)]"
             >
               {navItems.map((item) => {
                 const active = activeTab === item.id;
@@ -1835,11 +1750,6 @@ export function PulseShieldConsole({
                     incident={selectedIncident}
                     ambulances={ambulances}
                     hospitals={hospitals}
-                    erPrep={
-                      selectedIncident
-                        ? erPrepMap[selectedIncident.id] ?? DEFAULT_ER_PREP
-                        : DEFAULT_ER_PREP
-                    }
                     autoDispatchEnabled={autoDispatchEnabled}
                     autoDispatchState={
                       selectedIncident
@@ -1863,7 +1773,6 @@ export function PulseShieldConsole({
                     onResolve={handleResolve}
                     onReopen={handleReopen}
                     onDelete={handleDeleteIncident}
-                    onToggleChecklist={handleToggleChecklist}
                     onPauseAutoDispatch={markHumanInvolved}
                     onResumeAutoDispatch={resumeAutoDispatchForIncident}
                     onTriggerAiVerifyNow={handleTriggerAiVerifyNow}
@@ -1884,14 +1793,6 @@ export function PulseShieldConsole({
                 onUpdateStatus={handleUpdateAmbulanceStatus}
                 onRemoveAmbulance={handleRemoveAmbulance}
                 onRestoreHidden={handleRestoreHiddenAmbulances}
-              />
-            )}
-
-            {activeTab === 'hospitals' && (
-              <HospitalsView
-                hospitals={hospitals}
-                onAdjustTraumaBay={handleAdjustTraumaBay}
-                onCycleBloodBank={handleCycleBloodBank}
               />
             )}
 

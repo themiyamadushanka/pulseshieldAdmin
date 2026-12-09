@@ -5,7 +5,6 @@ import {
   AlertTriangle,
   Bot,
   Camera,
-  Check,
   CheckCircle2,
   Clock,
   Droplets,
@@ -26,7 +25,6 @@ import type {
   AllocationRecommendation,
   AmbulanceDoc,
   EmergencyIncident,
-  ErPrepChecklist,
   HospitalFacility,
 } from '@/lib/types';
 import { formatElapsed, formatHospitalEta } from '@/lib/dispatch-logic';
@@ -51,7 +49,6 @@ interface IncidentCommandPanelProps {
   incident: EmergencyIncident | null;
   ambulances: AmbulanceDoc[];
   hospitals: HospitalFacility[];
-  erPrep: ErPrepChecklist;
   autoDispatchEnabled?: boolean;
   autoDispatchState?: AutoDispatchIncidentState | null;
   nowMs: number;
@@ -72,11 +69,6 @@ interface IncidentCommandPanelProps {
   onResolve: (incidentId: string) => void;
   onReopen: (incidentId: string) => void;
   onDelete: (incidentId: string) => void;
-  onToggleChecklist: (
-    incidentId: string,
-    field: keyof ErPrepChecklist,
-    value: boolean
-  ) => void;
   onPauseAutoDispatch?: (incidentId: string) => void;
   onResumeAutoDispatch?: (incidentId: string) => void;
   onTriggerAiVerifyNow?: (incidentId: string) => void;
@@ -87,7 +79,6 @@ const ETA_PRESETS = ['4 mins', '6 mins', '8 mins', '12 mins'];
 export function IncidentCommandPanel({
   incident,
   ambulances,
-  erPrep,
   autoDispatchEnabled = true,
   autoDispatchState = null,
   nowMs,
@@ -101,7 +92,6 @@ export function IncidentCommandPanel({
   onResolve,
   onReopen,
   onDelete,
-  onToggleChecklist,
   onPauseAutoDispatch,
   onResumeAutoDispatch,
   onTriggerAiVerifyNow,
@@ -264,25 +254,6 @@ export function IncidentCommandPanel({
       : incident.status === 'RESOLVED'
         ? 'border-emerald-400/45 shadow-[0_8px_32px_rgba(16,185,129,0.08)]'
         : 'border-white/80 shadow-[0_8px_32px_rgba(0,0,0,0.04)]';
-
-  const checklistItems: {
-    key: keyof ErPrepChecklist;
-    label: string;
-    checked: boolean;
-  }[] = [
-    { key: 'erBayReserved', label: 'Trauma Bay', checked: erPrep.erBayReserved },
-    {
-      key: 'bloodCrossMatch',
-      label: `Blood ${incident.bloodType}`,
-      checked: erPrep.bloodCrossMatch,
-    },
-    {
-      key: 'surgeryStandby',
-      label: 'Surgery Team',
-      checked: erPrep.surgeryStandby,
-    },
-    { key: 'iceNotified', label: 'ICE Notified', checked: erPrep.iceNotified },
-  ];
 
   const phoneDigits = incident.emergencyContact.replace(/[^+\d]/g, '');
   const hasPhoneLink = phoneDigits.length >= 6;
@@ -977,45 +948,6 @@ export function IncidentCommandPanel({
             googleMapsApiKey={googleMapsApiKey}
             fleetSyncStatus={fleetSyncStatus}
           />
-        </div>
-      </div>
-
-      {/* ER Prep Checklist (local session state) */}
-      <div className="pt-4 border-t border-black/[0.06]">
-        <div className="flex items-center justify-between mb-2.5">
-          <span className="text-xs font-semibold text-[#6E6E73]">ER Prep</span>
-          <span className="text-xs font-mono tabular-nums text-[#6E6E73]">
-            {checklistItems.filter((c) => c.checked).length}/
-            {checklistItems.length}
-          </span>
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-          {checklistItems.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              aria-pressed={item.checked}
-              onClick={() =>
-                onToggleChecklist(incident.id, item.key, !item.checked)
-              }
-              className={`h-9 px-3 rounded-2xl text-xs font-medium border transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
-                item.checked
-                  ? 'bg-emerald-500/15 border-emerald-400/60 text-emerald-800'
-                  : 'bg-white/60 border-black/5 text-[#6E6E73] hover:bg-white/90 hover:text-[#1D1D1F]'
-              }`}
-            >
-              <span
-                className={`h-4 w-4 rounded-full flex items-center justify-center shrink-0 ${
-                  item.checked
-                    ? 'bg-emerald-600 text-white'
-                    : 'border border-black/20 bg-white'
-                }`}
-              >
-                {item.checked && <Check className="h-2.5 w-2.5" />}
-              </span>
-              <span className="truncate">{item.label}</span>
-            </button>
-          ))}
         </div>
       </div>
     </section>

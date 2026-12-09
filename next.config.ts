@@ -31,6 +31,12 @@ export default function nextConfig(phase: string): NextConfig {
       ],
     },
     output: 'standalone',
+    experimental: {
+      webpackBuildWorker: true,
+      parallelServerCompiles: true,
+      parallelServerBuildTraces: true,
+      optimizePackageImports: ['lucide-react'],
+    },
     outputFileTracingExcludes: {
       '*': [
         '.next-dev/**',
